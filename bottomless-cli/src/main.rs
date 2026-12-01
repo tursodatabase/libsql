@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
 use aws_sdk_s3::Client;
 use bytes::Bytes;
-use chrono::NaiveDateTime;
 use clap::{Parser, Subcommand};
+use jiff::civil::{Date, DateTime};
 use libsql_sys::{connection::NO_AUTOCHECKPOINT, wal::Sqlite3WalManager};
 use rusqlite::params;
 use std::path::PathBuf;
@@ -59,15 +59,17 @@ enum Commands {
         #[clap(
             long,
             conflicts_with = "generation",
-            long_help = "List only generations older than given date"
+            long_help = "List only generations older than given date",
+            value_parser = bottomless::replicator::parse_date
         )]
-        older_than: Option<chrono::NaiveDate>,
+        older_than: Option<Date>,
         #[clap(
             long,
             conflicts_with = "generation",
-            long_help = "List only generations newer than given date"
+            long_help = "List only generations newer than given date",
+            value_parser = bottomless::replicator::parse_date
         )]
-        newer_than: Option<chrono::NaiveDate>,
+        newer_than: Option<Date>,
         #[clap(
             long,
             short,
@@ -89,7 +91,8 @@ enum Commands {
             conflicts_with = "generation",
             long_help = "UTC timestamp which is an upper bound for the transactions to be restored."
         )]
-        utc_time: Option<NaiveDateTime>,
+        #[clap(value_parser = bottomless::replicator::parse_utc_datetime)]
+        utc_time: Option<DateTime>,
         #[clap(long, short, conflicts_with_all = ["generation", "utc_time"], long_help = "Restore from a local directory")]
         from_dir: Option<PathBuf>,
     },
@@ -107,7 +110,8 @@ enum Commands {
             conflicts_with = "generation",
             long_help = "UTC timestamp which is an upper bound for the transactions to be verified."
         )]
-        utc_time: Option<NaiveDateTime>,
+        #[clap(value_parser = bottomless::replicator::parse_utc_datetime)]
+        utc_time: Option<DateTime>,
     },
     #[clap(about = "Remove given generation from remote storage")]
     Rm {
@@ -116,9 +120,10 @@ enum Commands {
         #[clap(
             long,
             conflicts_with = "generation",
-            long_help = "Remove generations older than given date"
+            long_help = "Remove generations older than given date",
+            value_parser = bottomless::replicator::parse_date
         )]
-        older_than: Option<chrono::NaiveDate>,
+        older_than: Option<Date>,
         #[clap(long, short)]
         verbose: bool,
     },

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use chrono::NaiveDateTime;
 use futures_core::{Future, Stream};
+use jiff::civil::DateTime;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -139,5 +139,5 @@ pub enum RestoreOption {
     Generation(Uuid),
     /// Restore database state to a backup version present at a specific point in time.
     /// Granularity depends of how frequently WAL log pages are being snapshotted.
-    PointInTime(NaiveDateTime),
+    PointInTime(DateTime),
 }

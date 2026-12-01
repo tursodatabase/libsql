@@ -111,7 +111,7 @@ impl From<&Stats> for Option<QueriesStatsResponse> {
             let queries = queries.as_ref().unwrap();
             Some(QueriesStatsResponse {
                 id: queries.id(),
-                created_at: queries.created_at().timestamp() as u64,
+                created_at: queries.created_at().as_second() as u64,
                 count: queries.count(),
                 elapsed: QueriesLatencyStats::from(queries.hist(), &queries.elapsed()),
                 stats: queries

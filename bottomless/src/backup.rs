@@ -85,7 +85,7 @@ impl WalCopier {
         let mut ready_ranges = 0;
         for start in frames.clone().step_by(self.max_frames_per_batch) {
             let period_start = Instant::now();
-            let timestamp = chrono::Utc::now().timestamp() as u64;
+            let timestamp = jiff::Timestamp::now().as_second() as u64;
             let end = (start + self.max_frames_per_batch as u32).min(frames.end);
             let len = (end - start) as usize;
             let fdesc = format!(

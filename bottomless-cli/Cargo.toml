@@ -17,7 +17,7 @@ aws-sdk-s3 = "1"
 aws-smithy-types = "1"
 bottomless = { version = "0", path = "../bottomless" }
 bytes = "1"
-chrono = "0.4.23"
+jiff = "1"
 clap = { version = "4.0.29", features = ["derive"] }
 libsql-sys = { path = "../libsql-sys" }
 tokio = { version = "1.23.0", features = ["macros", "rt", "rt-multi-thread"] }
