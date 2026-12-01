@@ -61,7 +61,8 @@ pub struct Token {
     a: Option<Permission>,
     #[serde(default)]
     pub(crate) p: Option<Authorized>,
-    #[serde(with = "jwt_time", default)]
+    // jsonwebtoken 10 rejects a present-but-null `exp`, so omit unset claims.
+    #[serde(with = "jwt_time", default, skip_serializing_if = "Option::is_none")]
     exp: Option<DateTime<Utc>>,
 }
 
