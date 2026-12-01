@@ -22,7 +22,16 @@ pub struct RpcClientConfig<C = HttpConnector> {
 impl<C: Connector> RpcClientConfig<C> {
     pub(crate) async fn configure(&self) -> anyhow::Result<(Channel, tonic::transport::Uri)> {
         let uri = tonic::transport::Uri::from_maybe_shared(self.remote_url.clone())?;
-        let mut builder = Channel::builder(uri.clone());
+        // HTTP/2 pings on the replica -> primary channel. Without them a
+        // replication stream whose peer vanished without a FIN/RST (primary
+        // task replaced behind a load-balanced VIP, network partition) stays
+        // "open" forever: the replica waits on it and silently stops
+        // replicating. With pings the stream fails after the timeout and the
+        // replicator reconnects and handshakes again.
+        let mut builder = Channel::builder(uri.clone())
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(true);
         if let Some(ref tls_config) = self.tls_config {
             let cert_pem = std::fs::read_to_string(&tls_config.cert)?;
             let key_pem = std::fs::read_to_string(&tls_config.key)?;
