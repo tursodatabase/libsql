@@ -8,7 +8,7 @@ crate-type = ["cdylib", "staticlib"]
 doc = false
 
 [build-dependencies]
-cbindgen = "0.24.0"
+cbindgen = "0.29"
 
 [dependencies]
 bytes = "1.5.0"
