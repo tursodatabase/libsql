@@ -269,6 +269,9 @@ pub fn build_bundled(out_dir: &str, out_path: &Path) {
             let full_pattern = format!("{BUNDLED_DIR}/sqlean/{}", pattern);
             sqlean_sources.extend(glob(&full_pattern).unwrap().filter_map(Result::ok));
         }
+        // Headers are not compile units. Passing pcre2_internal.h to cc as a source
+        // breaks the arm64 cross link (ld.lld: unknown file type).
+        sqlean_sources.retain(|p| p.extension().map_or(true, |e| e != "h"));
 
         if cfg!(feature = "sqlean-extension-regexp") {
             // PCRE2 needs some macroses defined externally in constants.h file
