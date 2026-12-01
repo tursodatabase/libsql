@@ -557,6 +557,9 @@ async fn make_rpc_client_config(config: &Cli) -> anyhow::Result<Option<RpcClient
             let mut connector = HttpConnector::new();
             connector.enforce_http(false);
             connector.set_nodelay(true);
+            // TCP keepalive as a second line under the HTTP/2 pings set on the
+            // channel (config.rs): the kernel also drops a dead connection.
+            connector.set_keepalive(Some(Duration::from_secs(30)));
             let tls_config = if config.primary_grpc_tls {
                 Some(TlsConfig {
                     cert: config
