@@ -116,7 +116,7 @@ struct InfoResult {
 }
 
 #[derive(Debug)]
-struct PushFramesResult {
+pub(crate) struct PushFramesResult {
     max_frame_no: u32,
     baton: Option<String>,
 }
