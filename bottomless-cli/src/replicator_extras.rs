@@ -81,7 +81,10 @@ impl Replicator {
             {
                 Ok(head) => {
                     println!("\tmain database snapshot (db.{suffix}):");
-                    println!("\t\tobject size:   {}", head.content_length().unwrap_or_default());
+                    println!(
+                        "\t\tobject size:   {}",
+                        head.content_length().unwrap_or_default()
+                    );
                     println!(
                         "\t\tlast modified: {}",
                         head.last_modified()
