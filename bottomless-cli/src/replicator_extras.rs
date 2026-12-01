@@ -1,6 +1,5 @@
 use anyhow::Result;
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::types::ObjectAttributes;
 use aws_sdk_s3::Client;
 use aws_smithy_types::date_time::Format;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
@@ -63,32 +62,43 @@ impl Replicator {
     }
 
     pub(crate) async fn print_snapshot_summary(&self, generation: &uuid::Uuid) -> Result<()> {
-        match self
-            .client
-            .get_object_attributes()
-            .bucket(&self.bucket)
-            .key(format!("{}-{}/db.gz", self.db_name, generation))
-            .object_attributes(ObjectAttributes::ObjectSize)
-            .send()
-            .await
-        {
-            Ok(attrs) => {
-                println!("\tmain database snapshot:");
-                println!("\t\tobject size:   {}", attrs.object_size().unwrap());
-                println!(
-                    "\t\tlast modified: {}",
-                    attrs
-                        .last_modified()
-                        .map(|s| s.fmt(Format::DateTime).unwrap_or_else(|e| e.to_string()))
-                        .as_deref()
-                        .unwrap_or("never")
-                );
+        // The snapshot is db.<compression>: zstd (the default), gz or raw. Try
+        // them in the order restore does instead of assuming db.gz.
+        //
+        // HeadObject, not GetObjectAttributes: S3-compatible stores such as
+        // OCI Object Storage do not implement GetObjectAttributes and answer
+        // with a generic service error. HeadObject returns the same size and
+        // last-modified time and is supported everywhere.
+        for suffix in ["zstd", "gz", "raw"] {
+            let key = format!("{}-{}/db.{}", self.db_name, generation, suffix);
+            match self
+                .client
+                .head_object()
+                .bucket(&self.bucket)
+                .key(&key)
+                .send()
+                .await
+            {
+                Ok(head) => {
+                    println!("\tmain database snapshot (db.{suffix}):");
+                    println!("\t\tobject size:   {}", head.content_length().unwrap_or_default());
+                    println!(
+                        "\t\tlast modified: {}",
+                        head.last_modified()
+                            .map(|s| s.fmt(Format::DateTime).unwrap_or_else(|e| e.to_string()))
+                            .as_deref()
+                            .unwrap_or("never")
+                    );
+                    return Ok(());
+                }
+                Err(SdkError::ServiceError(err)) if err.err().is_not_found() => continue,
+                Err(e) => {
+                    println!("\tfailed to fetch main database snapshot info ({key}): {e}");
+                    return Ok(());
+                }
             }
-            Err(SdkError::ServiceError(err)) if err.err().is_no_such_key() => {
-                println!("\tno main database snapshot file found")
-            }
-            Err(e) => println!("\tfailed to fetch main database snapshot info: {e}"),
-        };
+        }
+        println!("\tno main database snapshot file found");
         Ok(())
     }
 
