@@ -16,7 +16,9 @@ use aws_sdk_s3::operation::list_objects::ListObjectsOutput;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::{Client, Config};
 use bytes::{Buf, Bytes};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use libsql_replication::injector::Injector as _;
 use libsql_replication::rpc::replication::Frame as RpcFrame;
 use libsql_sys::{Cipher, EncryptionConfig};
@@ -40,6 +42,41 @@ use uuid::{NoContext, Uuid};
 /// This effectively means that at least one in [MAX_RESTORE_STACK_DEPTH] number of
 /// consecutive generations has to have a snapshot included.
 const MAX_RESTORE_STACK_DEPTH: usize = 100;
+
+/// Tombstone value (Unix seconds) meaning "every generation": the timestamp of the
+/// largest `chrono::NaiveDateTime` (+262143-12-31T23:59:59 UTC). Tombstones written for deleted
+/// namespaces already hold this value in S3, and an older sqld reading a different one would
+/// treat the database as not deleted, so it stays byte-for-byte what it was.
+const TOMBSTONE_ALL: i64 = 8_210_266_876_799;
+
+/// Parses a UTC datetime given as `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds. Anything
+/// else is an error, notably a trailing `Z` or offset: a civil datetime has none, and silently
+/// dropping `+05:00` would restore to the wrong point in time.
+pub fn parse_utc_datetime(s: &str) -> std::result::Result<DateTime, jiff::Error> {
+    DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", s)
+}
+
+/// Parses a `YYYY-MM-DD` date.
+pub fn parse_date(s: &str) -> std::result::Result<jiff::civil::Date, jiff::Error> {
+    jiff::civil::Date::strptime("%Y-%m-%d", s)
+}
+
+/// Unix seconds of a civil datetime read as UTC. Beyond what [Timestamp] can hold, it saturates
+/// instead of failing: callers only compare it with generation timestamps.
+fn civil_to_unix_secs(datetime: &DateTime) -> i64 {
+    match TimeZone::UTC.to_timestamp(*datetime) {
+        Ok(timestamp) => timestamp.as_second(),
+        Err(_) if *datetime < DateTime::ZERO => Timestamp::MIN.as_second(),
+        Err(_) => Timestamp::MAX.as_second(),
+    }
+}
+
+/// A stored tombstone as a [Timestamp]. Values past its range (see [TOMBSTONE_ALL]) clamp to the
+/// ends: the result is only ever compared with generation timestamps, which are far inside it.
+fn unix_secs_to_timestamp(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs.clamp(Timestamp::MIN.as_second(), Timestamp::MAX.as_second()))
+        .expect("clamped to the Timestamp range")
+}
 
 pub type Result<T> = anyhow::Result<T>;
 
@@ -1172,14 +1209,11 @@ impl Replicator {
     // it should be more robust and continue looking if the first item does not
     // match the <db-name>-<generation-uuid>/ pattern.
     #[tracing::instrument(skip(self))]
-    pub async fn latest_generation_before(
-        &self,
-        timestamp: Option<&NaiveDateTime>,
-    ) -> Option<Uuid> {
+    pub async fn latest_generation_before(&self, timestamp: Option<&DateTime>) -> Option<Uuid> {
         tracing::debug!("last generation before");
         let mut next_marker: Option<String> = None;
         let prefix = format!("{}-", self.db_name);
-        let threshold = timestamp.map(|ts| ts.and_utc().timestamp() as u64);
+        let threshold = timestamp.map(|ts| civil_to_unix_secs(ts) as u64);
         loop {
             let mut request = self.list_objects().prefix(prefix.clone());
             if threshold.is_none() {
@@ -1221,14 +1255,10 @@ impl Replicator {
                                     Some(ts) => {
                                         let (unix_seconds, _) = ts.to_unix();
                                         if tracing::enabled!(tracing::Level::DEBUG) {
-                                            let ts = Utc
-                                                .timestamp_millis_opt((unix_seconds * 1000) as i64)
-                                                .unwrap()
-                                                .to_rfc3339();
                                             tracing::debug!(
                                                 "Generation candidate: {} - timestamp: {}",
                                                 generation,
-                                                ts
+                                                unix_secs_to_timestamp(unix_seconds as i64)
                                             );
                                         }
                                         if &unix_seconds <= threshold {
@@ -1304,7 +1334,7 @@ impl Replicator {
     async fn restore_from(
         &mut self,
         generation: Uuid,
-        timestamp: Option<NaiveDateTime>,
+        timestamp: Option<DateTime>,
     ) -> Result<(RestoreAction, bool)> {
         tracing::debug!("restoring from");
         if let Some(tombstoned_at) = self.is_tombstoned(generation).await? {
@@ -1359,7 +1389,7 @@ impl Replicator {
         &mut self,
         restore_path: &Path,
         generation: Uuid,
-        timestamp: Option<NaiveDateTime>,
+        timestamp: Option<DateTime>,
         last_frame: u32,
     ) -> Result<(RestoreAction, bool)> {
         tracing::debug!("Restoring database to `{}`", restore_path.display());
@@ -1569,7 +1599,7 @@ impl Replicator {
         page_size: usize,
         last_consistent_frame: Option<u32>,
         mut checksum: (u32, u32),
-        utc_time: Option<NaiveDateTime>,
+        utc_time: Option<DateTime>,
         db_path: &Path,
     ) -> Result<bool> {
         let encryption_config = self.encryption_config.clone();
@@ -1639,9 +1669,9 @@ impl Replicator {
                     }
                 }
                 if let Some(threshold) = utc_time.as_ref() {
-                    match DateTime::from_timestamp(timestamp as i64, 0).map(|t| t.naive_utc()) {
-                        Some(timestamp) => {
-                            if &timestamp > threshold {
+                    match Timestamp::from_second(timestamp as i64) {
+                        Ok(timestamp) => {
+                            if timestamp.as_second() > civil_to_unix_secs(threshold) {
                                 tracing::info!("Frame batch {} has timestamp more recent than expected {}. Stopping recovery.", key, timestamp);
                                 break 'restore_wal; // reached end of restoration timestamp
                             }
@@ -1787,7 +1817,7 @@ impl Replicator {
     async fn choose_generation(
         &mut self,
         generation: Option<Uuid>,
-        timestamp: Option<NaiveDateTime>,
+        timestamp: Option<DateTime>,
     ) -> Option<Uuid> {
         match generation {
             Some(gen) => Some(gen),
@@ -1803,7 +1833,7 @@ impl Replicator {
     pub async fn restore(
         &mut self,
         generation: Option<Uuid>,
-        timestamp: Option<NaiveDateTime>,
+        timestamp: Option<DateTime>,
     ) -> Result<(RestoreAction, bool)> {
         tracing::debug!("restoring with {generation:?} at {timestamp:?}");
         let generation = match self.choose_generation(generation, timestamp).await {
@@ -1959,20 +1989,20 @@ impl Replicator {
     }
 
     /// Marks current replicator database as deleted, invalidating all generations.
-    pub async fn delete_all(&self, older_than: Option<NaiveDateTime>) -> Result<DeleteAll> {
+    pub async fn delete_all(&self, older_than: Option<DateTime>) -> Result<DeleteAll> {
         tracing::info!(
             "Called for tombstoning of all contents of the '{}' database",
             self.db_name
         );
         let key = format!("{}.tombstone", self.db_name);
-        let threshold = older_than.unwrap_or(NaiveDateTime::MAX);
+        let threshold = older_than
+            .map(|older_than| civil_to_unix_secs(&older_than))
+            .unwrap_or(TOMBSTONE_ALL);
         self.client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
-            .body(ByteStream::from(
-                threshold.and_utc().timestamp().to_be_bytes().to_vec(),
-            ))
+            .body(ByteStream::from(threshold.to_be_bytes().to_vec()))
             .send()
             .await?;
         let delete_task = DeleteAll::new(
@@ -1984,10 +2014,10 @@ impl Replicator {
         Ok(delete_task)
     }
 
-    pub async fn is_tombstoned(&self, generation: Uuid) -> Result<Option<NaiveDateTime>> {
+    pub async fn is_tombstoned(&self, generation: Uuid) -> Result<Option<Timestamp>> {
         if let Some(tombstone) = self.get_tombstone().await? {
             if let Some(timestamp) = Self::generation_to_timestamp(&generation) {
-                if (tombstone.and_utc().timestamp() as u64) >= timestamp.to_unix().0 {
+                if (tombstone.as_second() as u64) >= timestamp.to_unix().0 {
                     return Ok(Some(tombstone));
                 };
             }
@@ -1996,7 +2026,7 @@ impl Replicator {
     }
 
     /// Checks if current replicator database has been marked as deleted.
-    pub async fn get_tombstone(&self) -> Result<Option<NaiveDateTime>> {
+    pub async fn get_tombstone(&self) -> Result<Option<Timestamp>> {
         let key = format!("{}.tombstone", self.db_name);
         let resp = self
             .client
@@ -2009,9 +2039,7 @@ impl Replicator {
             Ok(out) => {
                 let mut buf = [0u8; 8];
                 out.body.collect().await?.copy_to_slice(&mut buf);
-                let timestamp = i64::from_be_bytes(buf);
-                let tombstone = DateTime::from_timestamp(timestamp, 0).map(|t| t.naive_utc());
-                Ok(tombstone)
+                Ok(Some(unix_secs_to_timestamp(i64::from_be_bytes(buf))))
             }
             Err(SdkError::ServiceError(se)) => match se.into_err() {
                 GetObjectError::NoSuchKey(_) => Ok(None),
@@ -2030,11 +2058,12 @@ pub struct DeleteAll {
     client: Client,
     bucket: String,
     db_name: String,
-    threshold: NaiveDateTime,
+    /// Unix seconds: generations created before this are removed.
+    threshold: i64,
 }
 
 impl DeleteAll {
-    fn new(client: Client, bucket: String, db_name: String, threshold: NaiveDateTime) -> Self {
+    fn new(client: Client, bucket: String, db_name: String, threshold: i64) -> Self {
         DeleteAll {
             client,
             bucket,
@@ -2043,8 +2072,8 @@ impl DeleteAll {
         }
     }
 
-    pub fn threshold(&self) -> &NaiveDateTime {
-        &self.threshold
+    pub fn threshold(&self) -> Timestamp {
+        unix_secs_to_timestamp(self.threshold)
     }
 
     /// Performs hard deletion of all bottomless generations older than timestamp provided in
@@ -2077,7 +2106,7 @@ impl DeleteAll {
                     let prefix = &prefix[self.db_name.len() + 1..prefix.len() - 1];
                     let uuid = Uuid::try_parse(prefix)?;
                     if let Some(datetime) = Replicator::generation_to_timestamp(&uuid) {
-                        if datetime.to_unix().0 >= self.threshold.and_utc().timestamp() as u64 {
+                        if datetime.to_unix().0 >= self.threshold as u64 {
                             continue;
                         }
                         tracing::debug!("Removing generation {}", uuid);
@@ -2181,6 +2210,82 @@ impl std::fmt::Display for CompressionKind {
             CompressionKind::None => write!(f, "raw"),
             CompressionKind::Gzip => write!(f, "gz"),
             CompressionKind::Zstd => write!(f, "zstd"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn tombstone_all_is_what_chrono_wrote() {
+        // `chrono::NaiveDateTime::MAX.and_utc().timestamp()`: already stored in S3 for every
+        // namespace deleted so far, so it must not change.
+        assert_eq!(TOMBSTONE_ALL, 8_210_266_876_799);
+    }
+
+    #[test]
+    fn stored_tombstone_all_still_covers_every_generation() {
+        // Out of `Timestamp` range, so it clamps, and still sorts after any generation (UUID v7
+        // timestamps are 48-bit milliseconds, year 10889 at the very most; real ones are far
+        // below 9999).
+        let tombstone = unix_secs_to_timestamp(TOMBSTONE_ALL);
+        assert_eq!(tombstone.as_second(), Timestamp::MAX.as_second());
+        let generation = Uuid::parse_str("019a0000-0000-7000-8000-000000000000").unwrap();
+        let secs = Replicator::generation_to_timestamp(&generation)
+            .unwrap()
+            .to_unix()
+            .0;
+        assert!(tombstone.as_second() as u64 >= secs);
+    }
+
+    #[test]
+    fn tombstone_round_trips_inside_the_range() {
+        let ts = unix_secs_to_timestamp(1_700_000_000);
+        assert_eq!(ts.as_second(), 1_700_000_000);
+        assert_eq!(
+            unix_secs_to_timestamp(i64::MIN).as_second(),
+            Timestamp::MIN.as_second()
+        );
+        assert_eq!(
+            unix_secs_to_timestamp(i64::MAX).as_second(),
+            Timestamp::MAX.as_second()
+        );
+    }
+
+    #[test]
+    fn civil_datetime_is_read_as_utc() {
+        let dt = parse_utc_datetime("2026-11-30T12:34:56").unwrap();
+        assert_eq!(civil_to_unix_secs(&dt), 1_796_042_096);
+        assert_eq!(
+            civil_to_unix_secs(&DateTime::MAX),
+            Timestamp::MAX.as_second()
+        );
+        assert_eq!(
+            civil_to_unix_secs(&DateTime::MIN),
+            Timestamp::MIN.as_second()
+        );
+    }
+
+    #[test]
+    fn parses_only_plain_utc_datetimes() {
+        assert!(parse_utc_datetime("2026-11-30T12:34:56").is_ok());
+        assert!(parse_utc_datetime("2026-11-30T12:34:56.5").is_ok());
+        for bad in [
+            "2026-11-30T12:34:56Z",
+            "2026-11-30T12:34:56+05:00",
+            "2026-11-30T12:34:56[UTC]",
+            "2026-11-30 12:34:56",
+            "2026-11-30T12:34",
+            "2026-11-30",
+            "",
+        ] {
+            assert!(parse_utc_datetime(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_date("2026-11-30").unwrap().to_string(), "2026-11-30");
+        for bad in ["2026-11-30T00:00:00", "20261130", "2026-13-01", ""] {
+            assert!(parse_date(bad).is_err(), "{bad:?}");
         }
     }
 }

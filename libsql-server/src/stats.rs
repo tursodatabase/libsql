@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
-use chrono::{DateTime, DurationRound, Utc};
 use hdrhistogram::Histogram;
+use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
 use metrics::{counter, gauge, histogram, increment_counter};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -92,7 +92,7 @@ pub struct QueriesStats {
     stats_threshold: u64,
     hist: Histogram<u32>,
     expires_at: Option<Instant>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl QueriesStats {
@@ -104,7 +104,7 @@ impl QueriesStats {
             stats_threshold: 0,
             hist: Histogram::<u32>::new(3).unwrap(),
             expires_at: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -183,7 +183,7 @@ impl QueriesStats {
         self.hist.len() as u64
     }
 
-    pub(crate) fn created_at(&self) -> &DateTime<Utc> {
+    pub(crate) fn created_at(&self) -> &Timestamp {
         &self.created_at
     }
 }
@@ -534,9 +534,13 @@ async fn try_persist_stats(stats: Weak<Stats>, path: &Path) -> anyhow::Result<()
 }
 
 fn next_hour() -> Instant {
-    let utc_now = Utc::now();
-    let next_hour = (utc_now + chrono::Duration::hours(1))
-        .duration_trunc(chrono::Duration::hours(1))
+    let utc_now = Timestamp::now();
+    let next_hour = (utc_now + SignedDuration::from_hours(1))
+        .round(
+            TimestampRound::new()
+                .smallest(Unit::Hour)
+                .mode(RoundMode::Trunc),
+        )
         .unwrap();
-    Instant::now() + (next_hour - utc_now).to_std().unwrap()
+    Instant::now() + Duration::try_from(next_hour.duration_since(utc_now)).unwrap()
 }

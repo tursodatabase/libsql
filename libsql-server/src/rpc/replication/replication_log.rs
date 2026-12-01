@@ -4,9 +4,9 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use futures_core::Future;
+use jiff::Timestamp;
 pub use libsql_replication::rpc::replication as rpc;
 use libsql_replication::rpc::replication::log_offset::WalFlavor;
 use libsql_replication::rpc::replication::replication_log_server::ReplicationLog;
@@ -181,12 +181,12 @@ impl ReplicationLogService {
 }
 
 fn map_frame_stream_output(
-    r: Result<(libsql_replication::frame::Frame, Option<DateTime<Utc>>), LogReadError>,
+    r: Result<(libsql_replication::frame::Frame, Option<Timestamp>), LogReadError>,
 ) -> Result<Frame, Status> {
     match r {
         Ok((frame, ts)) => Ok(Frame {
             data: frame.bytes(),
-            timestamp: ts.map(|ts| ts.timestamp_millis()),
+            timestamp: ts.map(|ts| ts.as_millisecond()),
             durable_frame_no: None,
         }),
         Err(LogReadError::SnapshotRequired) => Err(Status::new(

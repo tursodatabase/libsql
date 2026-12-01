@@ -4,9 +4,9 @@ use axum::extract::{FromRef, Path, State};
 use axum::middleware::Next;
 use axum::routing::delete;
 use axum::Json;
-use chrono::NaiveDateTime;
 use futures::{SinkExt, StreamExt, TryStreamExt};
 use hyper::{Body, Request, StatusCode};
+use jiff::civil::DateTime;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -443,7 +443,16 @@ async fn handle_create_namespace<C: Connector>(
 
 #[derive(Debug, Deserialize)]
 struct ForkNamespaceReq {
-    timestamp: NaiveDateTime,
+    #[serde(deserialize_with = "deserialize_utc_datetime")]
+    timestamp: DateTime,
+}
+
+fn deserialize_utc_datetime<'de, D>(deserializer: D) -> Result<DateTime, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    bottomless::replicator::parse_utc_datetime(&s).map_err(serde::de::Error::custom)
 }
 
 async fn handle_fork_namespace<C>(
@@ -608,4 +617,36 @@ async fn delete_profile_heap(Path(profile): Path<String>) -> crate::Result<()> {
     let profile_dir = PathBuf::from("heap_profile").join(&profile);
     tokio::fs::remove_dir_all(&profile_dir).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(timestamp: &str) -> Result<ForkNamespaceReq, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({ "timestamp": timestamp }))
+    }
+
+    #[test]
+    fn fork_timestamp_is_a_utc_datetime() {
+        let req = parse("2026-11-30T12:34:56").unwrap();
+        assert_eq!(req.timestamp.to_string(), "2026-11-30T12:34:56");
+        let req = parse("2026-11-30T12:34:56.789").unwrap();
+        assert_eq!(req.timestamp.to_string(), "2026-11-30T12:34:56.789");
+    }
+
+    #[test]
+    fn fork_timestamp_rejects_an_offset() {
+        // A civil datetime has none: dropping `+05:00` would restore to the wrong moment.
+        for bad in [
+            "2026-11-30T12:34:56Z",
+            "2026-11-30T12:34:56+05:00",
+            "2026-11-30 12:34:56",
+            "2026-11-30",
+            "yesterday",
+            "",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 }

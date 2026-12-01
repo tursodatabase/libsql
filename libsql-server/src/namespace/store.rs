@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_lock::RwLock;
-use chrono::NaiveDateTime;
 use futures::TryFutureExt;
+use jiff::civil::DateTime;
 use moka::future::Cache;
 use once_cell::sync::OnceCell;
 use tokio::task::JoinSet;
@@ -214,7 +214,7 @@ impl NamespaceStore {
         from: NamespaceName,
         to: NamespaceName,
         to_config: DatabaseConfig,
-        timestamp: Option<NaiveDateTime>,
+        timestamp: Option<DateTime>,
     ) -> crate::Result<()> {
         if self.inner.has_shutdown.load(Ordering::Relaxed) {
             return Err(Error::NamespaceStoreShutdown);

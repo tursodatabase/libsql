@@ -2,8 +2,8 @@ use std::path::Path;
 use std::pin::Pin;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use libsql_replication::meta::WalIndexMeta;
 use libsql_replication::replicator::{Error, ReplicatorClient};
 use libsql_replication::rpc::replication::log_offset::WalFlavor;
@@ -215,9 +215,9 @@ impl ReplicatorClient for Client {
             .inspect_ok(|f| {
                 match f.timestamp {
                     Some(ts_millis) => {
-                        if let Some(commited_at) = DateTime::from_timestamp_millis(ts_millis) {
-                            let lat = Utc::now() - commited_at;
-                            match lat.to_std() {
+                        if let Ok(commited_at) = Timestamp::from_millisecond(ts_millis) {
+                            let lat = Timestamp::now().duration_since(commited_at);
+                            match std::time::Duration::try_from(lat) {
                                 Ok(lat) => {
                                     // we can record negative values if the clocks are out-of-sync. There is not
                                     // point in recording those values.

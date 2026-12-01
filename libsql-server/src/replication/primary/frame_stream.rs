@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::task::{ready, Poll};
 use std::{pin::Pin, task::Context};
 
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream};
+use jiff::Timestamp;
 use libsql_replication::frame::{Frame, FrameNo};
 
 use crate::replication::{LogReadError, ReplicationLogger};
@@ -102,7 +102,7 @@ enum FrameStreamState {
 }
 
 impl Stream for FrameStream {
-    type Item = Result<(Frame, Option<DateTime<Utc>>), LogReadError>;
+    type Item = Result<(Frame, Option<Timestamp>), LogReadError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.logger_closed_fut.poll_unpin(cx).is_ready() {

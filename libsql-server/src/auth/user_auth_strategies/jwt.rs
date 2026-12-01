@@ -1,7 +1,5 @@
 use std::fmt::{self, Debug, Formatter};
 
-use chrono::{DateTime, Utc};
-
 use crate::{
     auth::{
         authenticated::LegacyAuth,
@@ -61,34 +59,10 @@ pub struct Token {
     a: Option<Permission>,
     #[serde(default)]
     pub(crate) p: Option<Authorized>,
-    #[serde(with = "jwt_time", default)]
-    exp: Option<DateTime<Utc>>,
-}
-
-mod jwt_time {
-    use chrono::{DateTime, Utc};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(date: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match date {
-            Some(date) => serializer.serialize_i64(date.timestamp()),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Option::<i64>::deserialize(deserializer)?
-            .map(|x| {
-                DateTime::from_timestamp(x, 0).ok_or_else(|| D::Error::custom("invalid exp claim"))
-            })
-            .transpose()
-    }
+    // Seconds since the Unix epoch, as in the token. Not a date type: tokens that never expire
+    // carry values far past year 9999, which date types reject and jsonwebtoken accepts.
+    #[serde(default)]
+    exp: Option<i64>,
 }
 
 fn validate_any_jwt(
@@ -141,7 +115,7 @@ fn validate_jwt(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use jiff::Timestamp;
 
     use jsonwebtoken::{DecodingKey, EncodingKey};
     use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -251,7 +225,7 @@ mod tests {
             id: None,
             a: None,
             p: None,
-            exp: Some(Utc::now() - Duration::from_secs(5 * 60)),
+            exp: Some(Timestamp::now().as_second() - 5 * 60),
         };
 
         let token = encode(&token, &enc);
@@ -359,7 +333,7 @@ mod tests {
             id: None,
             a: None,
             p: None,
-            exp: Some(Utc::now() - Duration::from_secs(5 * 60)),
+            exp: Some(Timestamp::now().as_second() - 5 * 60),
         };
         let token = encode(&token, &multi_enc[0]);
 
@@ -380,7 +354,7 @@ mod tests {
             id: None,
             a: None,
             p: None,
-            exp: Some(Utc::now() - Duration::from_secs(5 * 60)),
+            exp: Some(Timestamp::now().as_second() - 5 * 60),
         };
         let token = encode(&token, &multi_enc[2]);
 

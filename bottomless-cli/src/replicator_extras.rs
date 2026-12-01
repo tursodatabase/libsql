@@ -3,7 +3,9 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::types::ObjectAttributes;
 use aws_sdk_s3::Client;
 use aws_smithy_types::date_time::Format;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use tokio::io::BufReader;
 
 pub(crate) struct Replicator {
@@ -24,15 +26,18 @@ impl std::ops::DerefMut for Replicator {
     }
 }
 
-fn uuid_to_datetime(uuid: &uuid::Uuid) -> chrono::NaiveDateTime {
+fn uuid_to_datetime(uuid: &uuid::Uuid) -> DateTime {
     let timestamp = bottomless::replicator::Replicator::generation_to_timestamp(uuid);
     let (seconds, _) = timestamp
         .as_ref()
         .map(uuid::Timestamp::to_unix)
         .unwrap_or_default();
-    chrono::DateTime::from_timestamp_millis((seconds * 1000) as i64)
-        .unwrap()
-        .naive_utc()
+    TimeZone::UTC.to_datetime(Timestamp::from_second(seconds as i64).unwrap_or(Timestamp::MAX))
+}
+
+/// `2026-11-30 12:00:00`, as the listings have always printed a UTC datetime.
+fn fmt_datetime(datetime: &DateTime) -> String {
+    datetime.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 pub(crate) async fn detect_db(client: &Client, bucket: &str, namespace: &str) -> Option<String> {
@@ -95,8 +100,8 @@ impl Replicator {
     pub(crate) async fn list_generations(
         &self,
         limit: Option<u64>,
-        older_than: Option<chrono::NaiveDate>,
-        newer_than: Option<chrono::NaiveDate>,
+        older_than: Option<Date>,
+        newer_than: Option<Date>,
         verbose: bool,
     ) -> Result<()> {
         let mut next_marker = None;
@@ -130,19 +135,23 @@ impl Replicator {
                     let prefix = &prefix[self.db_name.len() + 1..prefix.len() - 1];
                     let uuid = uuid::Uuid::try_parse(prefix)?;
                     let datetime = uuid_to_datetime(&uuid);
-                    if datetime.date() < newer_than.unwrap_or(chrono::NaiveDate::MIN) {
+                    if datetime.date() < newer_than.unwrap_or(Date::MIN) {
                         continue;
                     }
-                    if datetime.date() > older_than.unwrap_or(chrono::NaiveDate::MAX) {
+                    if datetime.date() > older_than.unwrap_or(Date::MAX) {
                         continue;
                     }
-                    println!("{} (created: {})", uuid, datetime.and_utc().to_rfc3339());
+                    println!(
+                        "{} (created: {})",
+                        uuid,
+                        datetime.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+                    );
                     if verbose {
                         let counter = self.get_remote_change_counter(&uuid).await?;
                         let consistent_frame = self.get_last_consistent_frame(&uuid).await?;
                         let m = self.get_metadata(&uuid).await?;
                         let parent = self.get_dependency(&uuid).await?;
-                        println!("\tcreated at (UTC):     {datetime}");
+                        println!("\tcreated at (UTC):     {}", fmt_datetime(&datetime));
                         println!("\tchange counter:       {counter:?}");
                         println!("\tconsistent WAL frame: {consistent_frame}");
                         if let Some((page_size, crc)) = m {
@@ -169,17 +178,23 @@ impl Replicator {
         }
     }
 
-    pub(crate) async fn remove_many(&self, older_than: NaiveDate, verbose: bool) -> Result<()> {
-        let older_than = NaiveDateTime::new(older_than, NaiveTime::MIN);
+    pub(crate) async fn remove_many(&self, older_than: Date, verbose: bool) -> Result<()> {
+        let older_than = older_than.to_datetime(jiff::civil::Time::midnight());
         let delete_all = self.inner.delete_all(Some(older_than)).await?;
         if verbose {
-            println!("Tombstoned {} at {}", self.inner.db_path, older_than);
+            println!(
+                "Tombstoned {} at {}",
+                self.inner.db_path,
+                fmt_datetime(&older_than)
+            );
         }
         let removed_generations = delete_all.commit().await?;
         if verbose {
             println!(
                 "Removed {} generations of {} up to {}",
-                removed_generations, self.inner.db_path, older_than
+                removed_generations,
+                self.inner.db_path,
+                fmt_datetime(&older_than)
             );
         }
         Ok(())
@@ -253,7 +268,10 @@ impl Replicator {
         let meta = self.get_metadata(&generation).await?;
         let dep = self.get_dependency(&generation).await?;
         println!("Generation {} for {}", generation, self.db_name);
-        println!("\tcreated at:           {}", uuid_to_datetime(&generation));
+        println!(
+            "\tcreated at:           {}",
+            fmt_datetime(&uuid_to_datetime(&generation))
+        );
         println!("\tchange counter:       {counter:?}");
         println!("\tconsistent WAL frame: {consistent_frame}");
         if let Some((page_size, crc)) = meta {

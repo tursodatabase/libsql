@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use bottomless::replicator::Replicator;
-use chrono::NaiveDateTime;
 use futures::TryStreamExt;
+use jiff::civil::DateTime;
 use libsql_replication::frame::FrameBorrowed;
 use tokio::fs::File;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -29,7 +29,7 @@ pub(super) async fn fork(
     from_config: MetaStoreHandle,
     to_ns: NamespaceName,
     to_config: MetaStoreHandle,
-    timestamp: Option<NaiveDateTime>,
+    timestamp: Option<DateTime>,
     store: NamespaceStore,
     primary_config: &PrimaryConfig,
     base_path: Arc<Path>,
@@ -120,7 +120,7 @@ pub struct ForkTask {
 }
 
 pub struct PointInTimeRestore {
-    pub timestamp: NaiveDateTime,
+    pub timestamp: DateTime,
     pub replicator_options: bottomless::replicator::Options,
 }
 

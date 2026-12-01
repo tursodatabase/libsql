@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use bytes::{Bytes, BytesMut};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use libsql_replication::frame::{Frame, FrameBorrowed, FrameHeader, FrameMut};
 use libsql_replication::snapshot::SnapshotFile;
 use libsql_sys::EncryptionConfig;
@@ -547,7 +547,7 @@ impl Generation {
 pub struct ReplicationLogger {
     pub generation: Generation,
     pub log_file: RwLock<LogFile>,
-    pub commit_timestamp_cache: moka::sync::Cache<FrameNo, DateTime<Utc>>,
+    pub commit_timestamp_cache: moka::sync::Cache<FrameNo, Timestamp>,
     compactor: LogCompactor,
     db_path: PathBuf,
     /// a notifier channel other tasks can subscribe to, and get notified when new frames become
@@ -776,7 +776,7 @@ impl ReplicationLogger {
         let mut log_file = self.log_file.write();
         log_file.commit()?;
         if let Some(frame_no) = log_file.header().last_frame_no() {
-            self.commit_timestamp_cache.insert(frame_no, Utc::now());
+            self.commit_timestamp_cache.insert(frame_no, Timestamp::now());
         }
         Ok(log_file.header().last_frame_no())
     }
