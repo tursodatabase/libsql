@@ -151,7 +151,12 @@ async fn detect_database(options: &Cli, namespace: &str) -> Result<(String, Stri
             }
         }
     };
-    let database_dir = database + "/dbs/" + namespace.strip_prefix("ns-").unwrap();
+    // sqld's bottomless id is `ns-<db id>:<namespace>` (`ns-:default` with no db
+    // id) and the namespace lives in <db path>/dbs/<namespace>/data. Older
+    // releases used `ns-<namespace>`; keep that form working too.
+    let id = namespace.strip_prefix("ns-").unwrap();
+    let ns_dir = id.rsplit_once(':').map_or(id, |(_, name)| name);
+    let database_dir = database + "/dbs/" + ns_dir;
     let database = database_dir.clone() + "/data";
     tracing::info!("Database: '{}' (namespace: {})", database, namespace);
     return Ok((database, database_dir));
