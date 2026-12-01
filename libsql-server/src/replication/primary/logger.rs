@@ -776,7 +776,8 @@ impl ReplicationLogger {
         let mut log_file = self.log_file.write();
         log_file.commit()?;
         if let Some(frame_no) = log_file.header().last_frame_no() {
-            self.commit_timestamp_cache.insert(frame_no, Timestamp::now());
+            self.commit_timestamp_cache
+                .insert(frame_no, Timestamp::now());
         }
         Ok(log_file.header().last_frame_no())
     }
