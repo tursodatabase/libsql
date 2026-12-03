@@ -12,7 +12,6 @@ pub mod transaction;
 
 use crate::hrana::cursor::{Cursor, Error, OwnedCursorStep};
 use crate::hrana::stream::HranaStream;
-use crate::parser::StmtKind;
 use crate::{params::Params, ValueType};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -86,6 +85,8 @@ pub enum HranaError {
     UnexpectedResponse(String),
     #[error("stream closed: `{0}`")]
     StreamClosed(String),
+    #[error("stream expired")]
+    StreamExpired,
     #[error("stream error: `{0:?}`")]
     StreamError(proto::Error),
     #[error("cursor error: `{0}`")]
@@ -117,7 +118,6 @@ where
     T: HttpSend,
 {
     stream: HranaStream<T>,
-    close_stream: bool,
     inner: Stmt,
     cols: Vec<String>,
 }
@@ -145,19 +145,8 @@ where
             )),
             Some(Err(e)) => Err(e),
             Some(Ok(stmt)) => {
-                // if we're already in transaction scope (non-autocommit) or we're starting
-                // a transaction, we DON'T want to close the stream
-                let in_tx_scope = !stream.is_autocommit()
-                    || matches!(stmt.kind, StmtKind::TxnBegin | StmtKind::TxnBeginReadOnly);
-                // if we're at COMMIT/ROLLBACK statement, we DO want to close the stream
-                let close_stream = !in_tx_scope || matches!(stmt.kind, StmtKind::TxnEnd);
                 let inner = Stmt::new(stmt.stmt, want_rows);
-                Ok(Statement {
-                    stream,
-                    close_stream,
-                    inner,
-                    cols,
-                })
+                Ok(Statement { stream, inner, cols })
             }
         }
     }
@@ -166,7 +155,7 @@ where
         let mut stmt = self.inner.clone();
         bind_params(params.clone(), &mut stmt);
 
-        let result = self.stream.execute_inner(stmt, self.close_stream).await?;
+        let result = self.stream.execute_inner(stmt).await?;
         Ok(result.affected_row_count as usize)
     }
 
@@ -174,7 +163,7 @@ where
         let mut stmt = self.inner.clone();
         bind_params(params.clone(), &mut stmt);
 
-        let _ = self.stream.execute_inner(stmt, self.close_stream).await?;
+        let _ = self.stream.execute_inner(stmt).await?;
         Ok(())
     }
 
