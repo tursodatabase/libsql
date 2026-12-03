@@ -107,8 +107,8 @@ where
         Ok(true)
     }
 
-    pub(super) async fn execute_inner(&self, stmt: Stmt, close_stream: bool) -> Result<StmtResult> {
-        let mut batch_res = self.batch_inner(Batch::single(stmt), close_stream).await?;
+    pub(super) async fn execute_inner(&self, stmt: Stmt) -> Result<StmtResult> {
+        let mut batch_res = self.batch_inner(Batch::single(stmt)).await?;
         if let Some(Some(error)) = batch_res.step_errors.pop() {
             return Err(HranaError::StreamError(error));
         }
@@ -121,33 +121,19 @@ where
         }
     }
 
-    pub(crate) async fn batch_inner(
-        &self,
-        batch: Batch,
-        close_stream: bool,
-    ) -> Result<BatchResult> {
+    pub(crate) async fn batch_inner(&self, batch: Batch) -> Result<BatchResult> {
         let mut client = self.inner.stream.lock().await;
-        let (resp, get_autocommit) = if close_stream {
-            tracing::trace!("send Hrana SQL batch (with closing the stream)");
-            let [resp, get_autocommit, _] = client
-                .send_requests([
+        tracing::trace!("send Hrana SQL batch");
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
+        let [resp, get_autocommit] = client
+            .send_requests(
+                [
                     StreamRequest::Batch(BatchStreamReq { batch }),
                     StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
-                    StreamRequest::Close(CloseStreamReq {}),
-                ])
-                .await?;
-            client.reset();
-            (resp, get_autocommit)
-        } else {
-            tracing::trace!("send Hrana SQL batch (leave the stream open)");
-            let [resp, get_autocommit] = client
-                .send_requests([
-                    StreamRequest::Batch(BatchStreamReq { batch }),
-                    StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
-                ])
-                .await?;
-            (resp, get_autocommit)
-        };
+                ],
+                retry_expired,
+            )
+            .await?;
         drop(client);
         match get_autocommit {
             StreamResponse::GetAutocommit(r) => {
@@ -180,15 +166,20 @@ where
 
     pub async fn cursor(&self, batch: Batch) -> Result<Cursor<T::Stream>> {
         let mut client = self.inner.stream.lock().await;
-        let cursor = client.open_cursor(batch).await?;
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
+        let cursor = client.open_cursor(batch, retry_expired).await?;
         Ok(cursor)
     }
 
     pub async fn store_sql(&self, sql: String) -> Result<StoredSql<T>> {
         let mut client = self.inner.stream.lock().await;
         let sql_id = client.next_sql_id();
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
         let resp = client
-            .send(StreamRequest::StoreSql(StoreSqlStreamReq { sql, sql_id }))
+            .send(
+                StreamRequest::StoreSql(StoreSqlStreamReq { sql, sql_id }),
+                retry_expired,
+            )
             .await?;
         match resp {
             StreamResponse::StoreSql(_) => {
@@ -201,8 +192,12 @@ where
 
     async fn close_sql(&self, sql_id: SqlId) -> Result<()> {
         let mut client = self.inner.stream.lock().await;
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
         let resp = client
-            .send(StreamRequest::CloseSql(CloseSqlStreamReq { sql_id }))
+            .send(
+                StreamRequest::CloseSql(CloseSqlStreamReq { sql_id }),
+                retry_expired,
+            )
             .await?;
         match resp {
             StreamResponse::CloseSql(_) => Ok(()),
@@ -224,7 +219,10 @@ where
                 replication_index: None,
             },
         };
-        let resp = client.send(StreamRequest::Describe(req)).await?;
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
+        let resp = client
+            .send(StreamRequest::Describe(req), retry_expired)
+            .await?;
         match resp {
             StreamResponse::Describe(resp) => Ok(resp.result),
             other => unexpected!(other),
@@ -245,7 +243,10 @@ where
                 replication_index: None,
             },
         };
-        let resp = client.send(StreamRequest::Sequence(req)).await?;
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
+        let resp = client
+            .send(StreamRequest::Sequence(req), retry_expired)
+            .await?;
         match resp {
             StreamResponse::Sequence(_) => Ok(()),
             other => unexpected!(other),
@@ -254,8 +255,12 @@ where
 
     pub async fn get_autocommit(&self) -> Result<bool> {
         let mut client = self.inner.stream.lock().await;
+        let retry_expired = self.inner.is_autocommit.load(Ordering::SeqCst);
         let resp = client
-            .send(StreamRequest::GetAutocommit(GetAutocommitStreamReq {}))
+            .send(
+                StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
+                retry_expired,
+            )
             .await?;
         match resp {
             StreamResponse::GetAutocommit(resp) => Ok(resp.is_autocommit),
@@ -313,21 +318,40 @@ impl<T> RawStream<T>
 where
     T: HttpSend,
 {
-    async fn send(&mut self, req: StreamRequest) -> Result<StreamResponse> {
-        let [resp] = self.send_requests([req]).await?;
+    async fn send(&mut self, req: StreamRequest, retry_expired: bool) -> Result<StreamResponse> {
+        let [resp] = self.send_requests([req], retry_expired).await?;
         Ok(resp)
     }
 
-    pub async fn open_cursor(&mut self, batch: Batch) -> Result<Cursor<T::Stream>> {
-        let msg = CursorReq {
-            baton: self.baton.borrow().clone(),
-            batch,
+    pub async fn open_cursor(
+        &mut self,
+        batch: Batch,
+        retry_expired: bool,
+    ) -> Result<Cursor<T::Stream>> {
+        let mut baton = self.baton.borrow().clone();
+        let mut retried_expired = false;
+        let stream = loop {
+            let msg = CursorReq {
+                baton: baton.clone(),
+                batch: batch.clone(),
+            };
+            let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
+            match self
+                .client
+                .http_send(self.cursor_url.clone(), self.auth_token.clone(), body)
+                .await
+            {
+                Err(HranaError::StreamExpired)
+                    if retry_expired && !retried_expired && baton.is_some() =>
+                {
+                    tracing::trace!("client stream expired; reopening it transparently");
+                    self.reset();
+                    baton = None;
+                    retried_expired = true;
+                }
+                result => break result?,
+            }
         };
-        let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
-        let stream = self
-            .client
-            .http_send(self.cursor_url.clone(), self.auth_token.clone(), body)
-            .await?;
         let (cursor, mut response) = Cursor::open(stream).await?;
         if let Some(base_url) = response.base_url.take() {
             self.pipeline_url = Arc::from(format!("{base_url}/v3/pipeline"));
@@ -349,6 +373,7 @@ where
     async fn send_requests<const N: usize>(
         &mut self,
         requests: [StreamRequest; N],
+        retry_expired: bool,
     ) -> Result<[StreamResponse; N]> {
         tracing::trace!(
             "client stream sending {} requests with baton `{}`: {:?}",
@@ -356,15 +381,31 @@ where
             self.baton.borrow().as_deref().unwrap_or_default(),
             requests
         );
-        let msg = PipelineReqBody {
-            baton: self.baton.borrow().clone(),
-            requests: Vec::from(requests),
+        let requests = Vec::from(requests);
+        let mut baton = self.baton.borrow().clone();
+        let mut retried_expired = false;
+        let body = loop {
+            let msg = PipelineReqBody {
+                baton: baton.clone(),
+                requests: requests.clone(),
+            };
+            let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
+            match self
+                .client
+                .http_send(self.pipeline_url.clone(), self.auth_token.clone(), body)
+                .await
+            {
+                Err(HranaError::StreamExpired)
+                    if retry_expired && !retried_expired && baton.is_some() =>
+                {
+                    tracing::trace!("client stream expired; reopening it transparently");
+                    self.reset();
+                    baton = None;
+                    retried_expired = true;
+                }
+                result => break result?,
+            }
         };
-        let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
-        let body = self
-            .client
-            .http_send(self.pipeline_url.clone(), self.auth_token.clone(), body)
-            .await?;
         let body = stream_to_bytes(body).await?;
         let mut response: PipelineRespBody = serde_json::from_slice(&body)?;
         if let Some(base_url) = response.base_url.take() {
@@ -409,11 +450,14 @@ where
 
     async fn finalize(&mut self, req: StreamRequest) -> Result<(StreamResponse, bool)> {
         let [resp, get_autocommit, _] = self
-            .send_requests([
-                req,
-                StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
-                StreamRequest::Close(CloseStreamReq {}),
-            ])
+            .send_requests(
+                [
+                    req,
+                    StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
+                    StreamRequest::Close(CloseStreamReq {}),
+                ],
+                false,
+            )
             .await?;
         let is_autocommit = match get_autocommit {
             StreamResponse::GetAutocommit(resp) => resp.is_autocommit,
