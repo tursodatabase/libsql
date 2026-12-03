@@ -285,7 +285,7 @@ where
     }
 
     pub async fn reset(&self) {
-        (*self.inner).stream.lock().await.reset();
+        self.inner.stream.lock().await.reset();
     }
 }
 
