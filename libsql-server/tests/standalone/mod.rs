@@ -74,6 +74,36 @@ fn basic_query() {
 }
 
 #[test]
+fn aggregate_order_by() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+
+    sim.host("primary", make_standalone_server);
+
+    sim.client("test", async {
+        let db = Database::open_remote_with_connector("http://primary:8080", "", TurmoilConnector)?;
+        let conn = db.connect()?;
+
+        conn.execute("CREATE TABLE t (name TEXT, pos INTEGER)", ())
+            .await?;
+        conn.execute("INSERT INTO t VALUES ('b', 2), ('a', 1)", ())
+            .await?;
+
+        let mut rows = conn
+            .query("SELECT group_concat(name ORDER BY pos) FROM t", ())
+            .await?;
+        let row = rows.next().await?.unwrap();
+        assert_eq!(row.get::<String>(0)?, "a,b");
+        assert!(rows.next().await?.is_none());
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
 fn basic_metrics() {
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(1000))
