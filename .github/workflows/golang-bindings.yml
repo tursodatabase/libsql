@@ -37,7 +37,9 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v3
       with:
-        go-version: '>=1.21'
+        # go1.27.4 rejects Rust static libraries (golang/go#83126).
+        # Unpin once go1.27.5 is out.
+        go-version: '1.27.3'
     - name: get TCL
       run: sudo apt-get install -y tcl8.6-dev
 
