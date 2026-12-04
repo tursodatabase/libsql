@@ -79,16 +79,12 @@ impl HttpsConnector {
             .expect("aws-lc-rs default provider supports TLS 1.2 and 1.3")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Self::with_config(Arc::new(config))
-    }
-
-    fn with_config(config: Arc<ClientConfig>) -> Self {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_nodelay(true);
         Self {
             http,
-            tls: TlsConnector::from(config),
+            tls: TlsConnector::from(Arc::new(config)),
         }
     }
 }
@@ -104,28 +100,19 @@ impl tower::Service<http::Uri> for HttpsConnector {
 
     fn call(&mut self, dst: http::Uri) -> Self::Future {
         let server_name = match dst.scheme_str() {
-            Some("http") => None,
-            Some("https") => match server_name(&dst) {
-                Ok(name) => Some(name),
-                Err(e) => return Box::pin(async move { Err(e.into()) }),
-            },
-            Some(other) => {
-                let e = io::Error::other(format!("unsupported scheme {other}"));
-                return Box::pin(async move { Err(e.into()) });
-            }
-            None => return Box::pin(async { Err(io::Error::other("missing scheme").into()) }),
+            Some("http") => Ok(None),
+            Some("https") => server_name(&dst).map(Some),
+            Some(other) => Err(io::Error::other(format!("unsupported scheme {other}"))),
+            None => Err(io::Error::other("missing scheme")),
         };
-
         let tcp = tower::Service::<http::Uri>::call(&mut self.http, dst);
         let tls = self.tls.clone();
         Box::pin(async move {
-            let tcp = tcp.await?;
-            match server_name {
-                None => Ok(MaybeTlsStream(Stream::Plain(tcp))),
-                Some(name) => Ok(MaybeTlsStream(Stream::Tls(Box::new(
-                    tls.connect(name, tcp).await?,
-                )))),
-            }
+            let stream = match server_name? {
+                None => Stream::Plain(tcp.await?),
+                Some(name) => Stream::Tls(tls.connect(name, tcp.await?).await?),
+            };
+            Ok(MaybeTlsStream(stream))
         })
     }
 }
@@ -145,7 +132,7 @@ pub struct MaybeTlsStream(Stream);
 
 enum Stream {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(TlsStream<TcpStream>),
 }
 
 impl Connection for MaybeTlsStream {
@@ -166,7 +153,7 @@ impl AsyncRead for MaybeTlsStream {
     ) -> Poll<io::Result<()>> {
         match &mut self.get_mut().0 {
             Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -179,7 +166,7 @@ impl AsyncWrite for MaybeTlsStream {
     ) -> Poll<io::Result<usize>> {
         match &mut self.get_mut().0 {
             Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -190,7 +177,7 @@ impl AsyncWrite for MaybeTlsStream {
     ) -> Poll<io::Result<usize>> {
         match &mut self.get_mut().0 {
             Stream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Stream::Tls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -204,14 +191,14 @@ impl AsyncWrite for MaybeTlsStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.get_mut().0 {
             Stream::Plain(s) => Pin::new(s).poll_flush(cx),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.get_mut().0 {
             Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
