@@ -150,6 +150,12 @@ cfg_wasm! {
 
 mod util;
 
+#[cfg(all(
+    feature = "tls",
+    any(feature = "replication", feature = "sync", feature = "remote")
+))]
+pub mod tls;
+
 pub mod errors;
 pub use errors::Error;
 
