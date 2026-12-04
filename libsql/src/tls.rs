@@ -292,6 +292,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn https_lists_post_quantum_hybrid_first() {
+        // A server that supports the hybrid would still pick it after a
+        // HelloRetryRequest if the client listed it last, so check the
+        // ClientHello order itself: servers that take the client's first
+        // key share (as the AWS load balancer may) only end up post-quantum
+        // when the hybrid comes first.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp);
+            let start = acceptor.await.unwrap();
+            start.client_hello().named_groups().unwrap().to_vec()
+        });
+
+        // The server hangs up after reading the ClientHello, so the request fails.
+        let _ = get(
+            HttpsConnector::with_roots(RootCertStore::empty()),
+            &format!("https://localhost:{port}/"),
+        )
+        .await;
+
+        let groups = server.await.unwrap();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+    }
+
     async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stream: S) {
         let mut buf = [0u8; 4096];
         let mut read = 0;
