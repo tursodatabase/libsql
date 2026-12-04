@@ -167,3 +167,6 @@ harness = false
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
+
+[package.metadata.cargo-udeps.ignore]
+normal = ["rustls", "tokio-rustls", "rustls-native-certs", "webpki-roots"]
