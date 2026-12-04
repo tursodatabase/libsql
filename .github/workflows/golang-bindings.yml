@@ -37,9 +37,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v3
       with:
-        # go1.27.4 rejects Rust static libraries (golang/go#83126).
-        # Unpin once go1.27.5 is out.
-        go-version: '1.27.3'
+        go-version: '>=1.21'
     - name: get TCL
       run: sudo apt-get install -y tcl8.6-dev
 
@@ -61,6 +59,11 @@ jobs:
 
     - name: Build sql-experimental
       run: cargo b -j16 --release -p sql-experimental
+
+    # go1.26.11+ and go1.27.4+ refuse archives with LLVM bitcode sections
+    # (golang/go#83126), which Rust's std objects carry. Only LTO uses them.
+    - name: Strip LLVM bitcode
+      run: objcopy --remove-section=.llvmbc --remove-section=.llvmcmd target/release/libsql_experimental.a
 
     - name: go-libsql checkout
       uses: actions/checkout@v3
