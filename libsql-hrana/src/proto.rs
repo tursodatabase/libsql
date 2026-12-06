@@ -51,7 +51,7 @@ pub struct CursorRespBody {
     pub base_url: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamRequest {
     #[serde(skip_deserializing)]
@@ -80,13 +80,13 @@ pub enum StreamResponse {
     GetAutocommit(GetAutocommitStreamResp),
 }
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct CloseStreamReq {}
 
 #[derive(Serialize, Deserialize, prost::Message)]
 pub struct CloseStreamResp {}
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct ExecuteStreamReq {
     #[prost(message, required, tag = "1")]
     pub stmt: Stmt,
@@ -98,7 +98,7 @@ pub struct ExecuteStreamResp {
     pub result: StmtResult,
 }
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct BatchStreamReq {
     #[prost(message, required, tag = "1")]
     pub batch: Batch,
@@ -110,7 +110,7 @@ pub struct BatchStreamResp {
     pub result: BatchResult,
 }
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct SequenceStreamReq {
     #[serde(default)]
     #[prost(string, optional, tag = "1")]
@@ -126,7 +126,7 @@ pub struct SequenceStreamReq {
 #[derive(Serialize, Deserialize, prost::Message)]
 pub struct SequenceStreamResp {}
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct DescribeStreamReq {
     #[serde(default)]
     #[prost(string, optional, tag = "1")]
@@ -145,7 +145,7 @@ pub struct DescribeStreamResp {
     pub result: DescribeResult,
 }
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct StoreSqlStreamReq {
     #[prost(int32, tag = "1")]
     pub sql_id: i32,
@@ -156,7 +156,7 @@ pub struct StoreSqlStreamReq {
 #[derive(Serialize, Deserialize, prost::Message)]
 pub struct StoreSqlStreamResp {}
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct CloseSqlStreamReq {
     #[prost(int32, tag = "1")]
     pub sql_id: i32,
@@ -165,7 +165,7 @@ pub struct CloseSqlStreamReq {
 #[derive(Serialize, Deserialize, prost::Message)]
 pub struct CloseSqlStreamResp {}
 
-#[derive(Serialize, Deserialize, prost::Message)]
+#[derive(Clone, Serialize, Deserialize, prost::Message)]
 pub struct GetAutocommitStreamReq {}
 
 #[derive(Serialize, Deserialize, prost::Message)]
