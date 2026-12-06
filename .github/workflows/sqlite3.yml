@@ -5,13 +5,16 @@ on:
     branches: [ "main" ]
     paths:
       - "libsql-sqlite3/**"
+      - ".github/workflows/sqlite3.yml"
   pull_request:
     paths:
       - "libsql-sqlite3/**"
+      - ".github/workflows/sqlite3.yml"
   merge_group:
     branches: [ "main" ]
     paths:
       - "libsql-sqlite3/**"
+      - ".github/workflows/sqlite3.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -19,7 +22,8 @@ concurrency:
 
 jobs:
   make-sqlite3:
-    runs-on: ubuntu-latest
+    # ubuntu-26.04 amd64v3 GCC enables FMA contraction, changing f8 vector decoding.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: libsql-sqlite3
