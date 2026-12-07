@@ -120366,6 +120366,50 @@ renameColumnFunc_done:
 }
 
 /*
+** Return the name of the collating sequence that the column declaration
+** zDecl (for example "x TEXT COLLATE NOCASE UNIQUE") gives to its column, in
+** memory obtained from sqlite3DbMalloc(), or "BINARY" if it has no COLLATE
+** clause. As in CREATE TABLE the last COLLATE clause wins. Only COLLATE
+** clauses outside of parentheses are column constraints, the others belong
+** to a DEFAULT, CHECK, GENERATED or REFERENCES expression.
+**
+** The parser does not record collations while it is parsing the statement
+** of an ALTER TABLE, so the declaration is scanned here instead.
+*/
+static char *alterColumnCollation(sqlite3 *db, const char *zDecl){
+  const unsigned char *z = (const unsigned char*)zDecl;
+  Token coll = {0, 0};
+  int depth = 0;
+  int n, tokenType;
+
+  /* The first token is the column name, which may itself be spelled COLLATE
+  ** if it is quoted. */
+  n = sqlite3GetToken(z, &tokenType);
+  z += n;
+  while( *z ){
+    n = sqlite3GetToken(z, &tokenType);
+    if( n<=0 ) break;
+    if( tokenType==TK_LP ){
+      depth++;
+    }else if( tokenType==TK_RP ){
+      depth--;
+    }else if( tokenType==TK_COLLATE && depth==0 ){
+      const unsigned char *zNext = z + n;
+      int nNext, typeNext;
+      do{
+        nNext = sqlite3GetToken(zNext, &typeNext);
+        if( typeNext==TK_SPACE ) zNext += nNext;
+      }while( typeNext==TK_SPACE && *zNext );
+      coll.z = (const char*)zNext;
+      coll.n = nNext>0 ? (unsigned)nNext : 0;
+    }
+    z += n;
+  }
+  if( coll.n==0 ) return sqlite3DbStrDup(db, sqlite3StrBINARY);
+  return sqlite3NameFromToken(db, &coll);
+}
+
+/*
 ** SQL function:
 **
 **     libsql_alter_column(SQL,TYPE,OBJ,DB,TABLE,COL,NEWNAME,QUOTE,TEMP)
@@ -120500,6 +120544,29 @@ static void alterColumnFunc(
   u16 primkey_differs = (iColFlags & COLFLAG_PRIMKEY) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_PRIMKEY);
   u16 unique_differs = (iColFlags & COLFLAG_UNIQUE) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_UNIQUE);
   u16 generated_differs = (iColFlags & COLFLAG_GENERATED) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_GENERATED);
+  /* An index column without its own COLLATE clause inherits the collating
+  ** sequence of the table column. Changing the collation would then change
+  ** the sort order of an existing b-tree without rebuilding it, so refuse to
+  ** do that for any index that uses the column. */
+  u16 collation_differs = 0;
+  {
+    char *zNewColl = alterColumnCollation(db, zNew);
+    const char *zOldColl = sqlite3ColumnColl(&pTab->aCol[iCol]);
+    if( zOldColl==0 ) zOldColl = sqlite3StrBINARY;
+    if( zNewColl && sqlite3StrICmp(zOldColl, zNewColl)!=0 ){
+      for(pIdx=pTab->pIndex; pIdx && !collation_differs; pIdx=pIdx->pNext){
+        for(i=0; i<pIdx->nKeyCol; i++){
+          if( pIdx->aiColumn[i]==iCol
+           && sqlite3StrICmp(pIdx->azColl[i], zOldColl)==0
+          ){
+            collation_differs = 1;
+            break;
+          }
+        }
+      }
+    }
+    sqlite3DbFree(db, zNewColl);
+  }
   renameParseCleanup(&sPostAlterParse);
 
   if (primkey_differs) {
@@ -120513,6 +120580,10 @@ static void alterColumnFunc(
   } else if (generated_differs) {
     rc = SQLITE_ERROR;
     sParse.zErrMsg = sqlite3MPrintf(sParse.db, "GENERATED constraint cannot be altered");
+    goto alterColumnFunc_done;
+  } else if (collation_differs) {
+    rc = SQLITE_ERROR;
+    sParse.zErrMsg = sqlite3MPrintf(sParse.db, "COLLATE of an indexed column cannot be altered");
     goto alterColumnFunc_done;
   }
 
