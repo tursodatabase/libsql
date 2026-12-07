@@ -1751,6 +1751,126 @@ renameColumnFunc_done:
 }
 
 /*
+** ALTER COLUMN only rewrites the CREATE TABLE text, so every record that was
+** written under the old definition is read through the new one. Two parts of
+** the definition change what such a record reads as:
+**
+**   *  The DEFAULT. A record that ends before the column, because the column
+**      was added by ALTER TABLE ADD COLUMN after the row was written, reads
+**      as the column's current DEFAULT.
+**
+**   *  Whether the column has REAL affinity. A REAL value with no fractional
+**      part is stored as an integer and turned back into a REAL on every
+**      read, but only for a column with REAL affinity.
+**
+** Return ALTER_COL_SHORT_DEFAULT if the DEFAULT of column iCol of pTab would
+** be different in pNewCol and some record of the table ends before the column,
+** ALTER_COL_REAL_AFFINITY if pNewCol has REAL affinity and pTab's column
+** doesn't or the other way round and some record stores an integer in the
+** column, and 0 if neither is the case, so that no existing row changes.
+*/
+#define ALTER_COL_SHORT_DEFAULT  1
+#define ALTER_COL_REAL_AFFINITY  2
+static int alterColumnChangesRows(
+  sqlite3 *db,                    /* Database connection */
+  Table *pTab,                    /* The table, as it is now */
+  int iCol,                       /* Index of the column in pTab */
+  Table *pNewTab,                 /* The table as it would be after ALTER */
+  Column *pNewCol                 /* The column of pNewTab */
+){
+  Column *pOld = &pTab->aCol[iCol];
+  Expr *pOldDflt = sqlite3ColumnExpr(pTab, pOld);
+  Expr *pNewDflt = sqlite3ColumnExpr(pNewTab, pNewCol);
+  int bDefault;                   /* True if the DEFAULT changes */
+  int bReal;                      /* True if REAL affinity changes */
+  int iDb;                        /* Database holding the table */
+  int iTarget;                    /* Position of the column in the record */
+  Btree *pBt;
+  BtCursor *pCur;
+  KeyInfo *pKeyInfo = 0;         /* Needed to read a WITHOUT ROWID table */
+  u8 *aBuf = 0;
+  u32 nBuf;
+  int rc, res = 0;
+  int eRet = 0;
+
+  if( !IsOrdinaryTable(pTab) || pTab->tnum==0 ) return 0;
+  /* A rowid alias is never stored, and generated columns have no DEFAULT */
+  if( pTab->iPKey==iCol ) return 0;
+  if( pOld->colFlags & (COLFLAG_GENERATED|COLFLAG_VIRTUAL) ) return 0;
+
+  /* DEFAULT clauses are compared by the text that the parser keeps for them */
+  if( pOldDflt==0 || pNewDflt==0 ){
+    bDefault = (pOldDflt!=pNewDflt);
+  }else{
+    bDefault = pOldDflt->op!=pNewDflt->op
+            || pOldDflt->u.zToken==0 || pNewDflt->u.zToken==0
+            || strcmp(pOldDflt->u.zToken, pNewDflt->u.zToken)!=0;
+  }
+  bReal = (pOld->affinity==SQLITE_AFF_REAL)!=(pNewCol->affinity==SQLITE_AFF_REAL);
+  if( !bDefault && !bReal ) return 0;
+
+  if( HasRowid(pTab) ){
+    iTarget = sqlite3TableColumnToStorage(pTab, (i16)iCol);
+  }else{
+    iTarget = sqlite3TableColumnToIndex(sqlite3PrimaryKeyIndex(pTab), (i16)iCol);
+  }
+  if( iTarget<0 ) return 0;
+
+  iDb = sqlite3SchemaToIndex(db, pTab->pSchema);
+  pBt = db->aDb[iDb].pBt;
+  nBuf = 18 + 9*(u32)(pTab->nCol+1);
+  aBuf = sqlite3DbMallocRaw(db, nBuf + sqlite3BtreeCursorSize());
+  if( aBuf==0 ) return 0;
+  if( !HasRowid(pTab) ){
+    /* The records are the keys of an index b-tree. Nothing is compared while
+    ** scanning it, so a KeyInfo without collations will do. */
+    pKeyInfo = sqlite3KeyInfoAlloc(db, sqlite3PrimaryKeyIndex(pTab)->nKeyCol, 1);
+    if( pKeyInfo==0 ){
+      sqlite3DbFree(db, aBuf);
+      return 0;
+    }
+  }
+  pCur = (BtCursor*)&aBuf[nBuf];
+  sqlite3BtreeCursorZero(pCur);
+  rc = sqlite3BtreeCursor(pBt, pTab->tnum, 0, pKeyInfo, pCur);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3BtreeFirst(pCur, &res);
+    while( rc==SQLITE_OK && res==0 && eRet==0 ){
+      u32 nPay = sqlite3BtreePayloadSize(pCur);
+      u32 nRead = nPay<nBuf ? nPay : nBuf;
+      rc = sqlite3BtreePayload(pCur, 0, nRead, aBuf);
+      if( rc!=SQLITE_OK ) break;
+      if( nRead>0 ){
+        u32 nHdr;                 /* Size of the record header */
+        u32 off;                  /* Offset in the header */
+        int iField = 0;           /* Field that off is at */
+        int bFound = 0;
+        off = getVarint32(aBuf, nHdr);
+        if( nHdr>nRead ) nHdr = nRead;
+        while( off<nHdr && iField<=iTarget ){
+          u32 st;
+          u8 nVar = getVarint32(&aBuf[off], st);
+          off += nVar;
+          if( iField==iTarget ){
+            bFound = 1;
+            if( bReal && ((st>=1 && st<=6) || st==8 || st==9) ){
+              eRet = ALTER_COL_REAL_AFFINITY;
+            }
+          }
+          iField++;
+        }
+        if( !bFound && bDefault ) eRet = ALTER_COL_SHORT_DEFAULT;
+      }
+      rc = sqlite3BtreeNext(pCur, 0);
+    }
+    sqlite3BtreeCloseCursor(pCur);
+  }
+  sqlite3KeyInfoUnref(pKeyInfo);
+  sqlite3DbFree(db, aBuf);
+  return eRet;
+}
+
+/*
 ** SQL function:
 **
 **     libsql_alter_column(SQL,TYPE,OBJ,DB,TABLE,COL,NEWNAME,QUOTE,TEMP)
@@ -1885,6 +2005,7 @@ static void alterColumnFunc(
   u16 primkey_differs = (iColFlags & COLFLAG_PRIMKEY) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_PRIMKEY);
   u16 unique_differs = (iColFlags & COLFLAG_UNIQUE) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_UNIQUE);
   u16 generated_differs = (iColFlags & COLFLAG_GENERATED) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_GENERATED);
+  int rows_change = alterColumnChangesRows(db, pTab, iCol, pNewTab, &pNewTab->aCol[iNewCol]);
   renameParseCleanup(&sPostAlterParse);
 
   if (primkey_differs) {
@@ -1898,6 +2019,20 @@ static void alterColumnFunc(
   } else if (generated_differs) {
     rc = SQLITE_ERROR;
     sParse.zErrMsg = sqlite3MPrintf(sParse.db, "GENERATED constraint cannot be altered");
+    goto alterColumnFunc_done;
+  } else if (rows_change==ALTER_COL_SHORT_DEFAULT) {
+    rc = SQLITE_ERROR;
+    sParse.zErrMsg = sqlite3MPrintf(sParse.db,
+        "DEFAULT of column \"%s\" cannot be altered: existing rows were written before the column was added "
+        "and would read the new value. Run UPDATE \"%w\" SET \"%w\" = \"%w\" first",
+        zOld, zTable, zOld, zOld);
+    goto alterColumnFunc_done;
+  } else if (rows_change==ALTER_COL_REAL_AFFINITY) {
+    rc = SQLITE_ERROR;
+    sParse.zErrMsg = sqlite3MPrintf(sParse.db,
+        "REAL affinity of column \"%s\" cannot be altered: existing rows store integral values as integers "
+        "and would read back differently",
+        zOld);
     goto alterColumnFunc_done;
   }
 
