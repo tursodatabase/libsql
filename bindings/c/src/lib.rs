@@ -266,11 +266,7 @@ pub unsafe extern "C" fn libsql_open_sync_with_config(
         let mut builder =
             Builder::new_synced_database(db_path, primary_url.to_owned(), auth_token.to_owned());
         if config.with_webpki != 0 {
-            let https = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_webpki_roots()
-                .https_or_http()
-                .enable_http1()
-                .build();
+            let https = libsql::tls::HttpsConnector::with_webpki_roots();
             builder = builder.connector(https);
         }
         if !config.remote_encryption_key.is_null() {
@@ -311,11 +307,7 @@ pub unsafe extern "C" fn libsql_open_sync_with_config(
         auth_token.to_string(),
     );
     if config.with_webpki != 0 {
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build();
+        let https = libsql::tls::HttpsConnector::with_webpki_roots();
         builder = builder.connector(https);
     }
     if config.sync_interval > 0 {
@@ -493,11 +485,7 @@ unsafe fn libsql_open_remote_internal(
     };
 
     if with_webpki {
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build();
+        let https = libsql::tls::HttpsConnector::with_webpki_roots();
         builder = builder.connector(https);
     }
     match RT.block_on(builder.build()) {
