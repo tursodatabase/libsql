@@ -57,5 +57,105 @@ do_test libsql_alter-err.3 {
   catchsql { ALTER TABLE t3 ALTER COLUMN y TO y GENERATED ALWAYS AS (2 * x) VIRTUAL; }
 } {1 {error in adding y GENERATED ALWAYS AS (2 * x) VIRTUAL to t3: GENERATED constraint cannot be altered}}
 
-finish_test
+# ALTER COLUMN does not rewrite existing rows, so it must not change what they
+# read as. A row written before ADD COLUMN reads the column's current DEFAULT.
+reset_db
+do_execsql_test libsql_alter-rows.1 {
+  CREATE TABLE account(id INTEGER PRIMARY KEY, name TEXT);
+  INSERT INTO account(name) VALUES('ann'), ('bob');
+  ALTER TABLE account ADD COLUMN plan TEXT NOT NULL DEFAULT 'free';
+  ALTER TABLE account ADD COLUMN credits INTEGER DEFAULT 100;
+  CREATE INDEX account_plan ON account(plan);
+  INSERT INTO account(name) VALUES('cy');
+} {}
+do_catchsql_test libsql_alter-rows.2 {
+  ALTER TABLE account ALTER COLUMN plan TO plan TEXT NOT NULL DEFAULT 'trial';
+} {1 {error in adding plan TEXT NOT NULL DEFAULT 'trial' to account: DEFAULT of column "plan" cannot be altered: existing rows were written before the column was added and would read the new value. Run UPDATE "account" SET "plan" = "plan" first}}
+do_catchsql_test libsql_alter-rows.3 {
+  ALTER TABLE account ALTER COLUMN credits TO credits INTEGER;
+} {1 {error in adding credits INTEGER to account: DEFAULT of column "credits" cannot be altered: existing rows were written before the column was added and would read the new value. Run UPDATE "account" SET "credits" = "credits" first}}
+do_execsql_test libsql_alter-rows.4 {
+  SELECT id, name, quote(plan), quote(credits) FROM account ORDER BY id;
+  SELECT count(*) FROM account WHERE plan = 'free';
+  PRAGMA integrity_check;
+} {1 ann 'free' 100 2 bob 'free' 100 3 cy 'free' 100 3 ok}
 
+# Re-declaring the same DEFAULT is fine
+do_execsql_test libsql_alter-rows.5 {
+  ALTER TABLE account ALTER COLUMN plan TO plan TEXT NOT NULL DEFAULT 'free';
+  SELECT sql FROM sqlite_master WHERE name = 'account';
+} {{CREATE TABLE account(id INTEGER PRIMARY KEY, name TEXT, plan TEXT NOT NULL DEFAULT 'free', credits INTEGER DEFAULT 100)}}
+
+# Once the rows hold the values, the DEFAULT only matters for new rows
+do_execsql_test libsql_alter-rows.6 {
+  UPDATE account SET plan = plan, credits = credits;
+  ALTER TABLE account ALTER COLUMN plan TO plan TEXT NOT NULL DEFAULT 'trial';
+  ALTER TABLE account ALTER COLUMN credits TO credits INTEGER;
+  INSERT INTO account(name) VALUES('dee');
+  SELECT id, name, quote(plan), quote(credits) FROM account ORDER BY id;
+  SELECT count(*) FROM account WHERE plan = 'free';
+  SELECT count(*) FROM account NOT INDEXED WHERE plan = 'free';
+  PRAGMA integrity_check;
+} {1 ann 'free' 100 2 bob 'free' 100 3 cy 'free' 100 4 dee 'trial' NULL 3 3 ok}
+
+# A table that never had a column added, and an empty one, may change DEFAULT
+do_execsql_test libsql_alter-rows.7 {
+  CREATE TABLE a1(x, y DEFAULT 1);
+  INSERT INTO a1(x) VALUES(1);
+  ALTER TABLE a1 ALTER COLUMN y TO y DEFAULT 2;
+  CREATE TABLE a2(x);
+  ALTER TABLE a2 ADD COLUMN y DEFAULT 1;
+  ALTER TABLE a2 ALTER COLUMN y TO y DEFAULT 2;
+  SELECT sql FROM sqlite_master WHERE name IN ('a1', 'a2') ORDER BY name;
+} {{CREATE TABLE a1(x, y DEFAULT 2)} {CREATE TABLE a2(x, y DEFAULT 2)}}
+
+# Same for WITHOUT ROWID tables
+do_execsql_test libsql_alter-rows.8 {
+  CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+  INSERT INTO w VALUES('a', 1);
+  ALTER TABLE w ADD COLUMN d INT DEFAULT 5;
+} {}
+do_catchsql_test libsql_alter-rows.9 {
+  ALTER TABLE w ALTER COLUMN d TO d INT DEFAULT 6;
+} {1 {error in adding d INT DEFAULT 6 to w: DEFAULT of column "d" cannot be altered: existing rows were written before the column was added and would read the new value. Run UPDATE "w" SET "d" = "d" first}}
+
+# A REAL value without a fractional part is stored as an integer and turned
+# back into a REAL when it is read, which only a REAL column does.
+do_execsql_test libsql_alter-rows.10 {
+  CREATE TABLE price(id INTEGER PRIMARY KEY, amount REAL);
+  INSERT INTO price(amount) VALUES(5.0), (2.5), (100);
+} {}
+do_catchsql_test libsql_alter-rows.11 {
+  ALTER TABLE price ALTER COLUMN amount TO amount;
+} {1 {error in adding amount to price: REAL affinity of column "amount" cannot be altered: existing rows store integral values as integers and would read back differently}}
+do_catchsql_test libsql_alter-rows.12 {
+  ALTER TABLE price ALTER COLUMN amount TO amount TEXT;
+} {1 {error in adding amount TEXT to price: REAL affinity of column "amount" cannot be altered: existing rows store integral values as integers and would read back differently}}
+do_execsql_test libsql_alter-rows.13 {
+  SELECT quote(amount), typeof(amount) FROM price ORDER BY id;
+} {5.0 real 2.5 real 100.0 real}
+do_execsql_test libsql_alter-rows.14 {
+  ALTER TABLE price ALTER COLUMN amount TO amount REAL DEFAULT 1.5;
+  SELECT sql FROM sqlite_master WHERE name = 'price';
+} {{CREATE TABLE price(id INTEGER PRIMARY KEY, amount REAL DEFAULT 1.5)}}
+
+# Nothing is stored as an integer, so nothing changes
+do_execsql_test libsql_alter-rows.15 {
+  CREATE TABLE p2(a REAL);
+  INSERT INTO p2 VALUES(2.5), (NULL);
+  ALTER TABLE p2 ALTER COLUMN a TO a TEXT;
+  CREATE TABLE p3(a REAL);
+  ALTER TABLE p3 ALTER COLUMN a TO a TEXT;
+  SELECT group_concat(sql, ' ') FROM sqlite_master WHERE name IN ('p2', 'p3') ORDER BY name;
+} {{CREATE TABLE p2(a TEXT) CREATE TABLE p3(a TEXT)}}
+
+# ... and the other way: integers in a column that gains REAL affinity
+do_execsql_test libsql_alter-rows.16 {
+  CREATE TABLE p4(a INTEGER);
+  INSERT INTO p4 VALUES(3);
+}  {}
+do_catchsql_test libsql_alter-rows.17 {
+  ALTER TABLE p4 ALTER COLUMN a TO a REAL;
+} {1 {error in adding a REAL to p4: REAL affinity of column "a" cannot be altered: existing rows store integral values as integers and would read back differently}}
+
+finish_test
