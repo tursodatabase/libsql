@@ -788,6 +788,42 @@ int vectorIndexDrop(sqlite3 *db, const char *zDbSName, const char *zIdxName) {
   return rcIdx != SQLITE_OK ? rcIdx : rcParams;
 }
 
+/*
+ * Generate the code that drops the vector index zIdxName of database iDb: its
+ * shadow table (which holds the graph) and its row in the table of index
+ * parameters. The statements are compiled into the program that is being
+ * built, so they run, in its transaction, only if that program does. Nothing
+ * is changed while the statement is parsed, which also happens for EXPLAIN,
+ * for statements that are never stepped and for statements that fail later.
+ *
+ * Several tables are destroyed by the one program. In an auto-vacuum database
+ * destroying a table moves the largest root page into its place, which the
+ * root page numbers fixed at compile time of the other Destroy opcodes don't
+ * know about. SQLite avoids that by destroying the root pages of a table from
+ * the largest down. That can't be done across the two statements, so in an
+ * auto-vacuum database the index is still dropped immediately, as it was
+ * before.
+*/
+void vectorIndexDropCode(Parse *pParse, int iDb, const char *zIdxName){
+  sqlite3 *db = pParse->db;
+  const char *zDbSName = db->aDb[iDb].zDbSName;
+
+  assert( zDbSName != NULL );
+#ifndef SQLITE_OMIT_AUTOVACUUM
+  if( sqlite3BtreeGetAutoVacuum(db->aDb[iDb].pBt)!=BTREE_AUTOVACUUM_NONE ){
+    vectorIndexDrop(db, zDbSName, zIdxName);
+    return;
+  }
+#endif
+  sqlite3NestedParse(pParse, "DROP TABLE IF EXISTS \"%w\".\"%w_shadow\"", zDbSName, zIdxName);
+  if( sqlite3FindTable(db, VECTOR_INDEX_GLOBAL_META_TABLE, zDbSName) ){
+    sqlite3NestedParse(pParse,
+      "DELETE FROM \"%w\"." VECTOR_INDEX_GLOBAL_META_TABLE " WHERE name = %Q",
+      zDbSName, zIdxName
+    );
+  }
+}
+
 int vectorIndexClear(sqlite3 *db, const char *zDbSName, const char *zIdxName) {
   assert( zDbSName != NULL );
 

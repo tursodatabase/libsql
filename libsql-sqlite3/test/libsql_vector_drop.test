@@ -1,0 +1,156 @@
+# 2026-12-06
+#
+# Copyright 2024 the libSQL authors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of
+# this software and associated documentation files (the "Software"), to deal in
+# the Software without restriction, including without limitation the rights to
+# use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+# the Software, and to permit persons to whom the Software is furnished to do so,
+# subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+# FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+# COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+# IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+# CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+#
+#***********************************************************************
+#***********************************************************************
+# This file implements regression tests for libSQL library.  The
+# focus of this file is dropping vector indexes: the shadow table and the
+# parameters of the index are dropped by the program of the DROP statement,
+# when it runs, and not while the statement is compiled.
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix vector_drop
+
+sqlite3_db_config_lookaside db 0 0 0
+
+proc setup_doc {} {
+  db eval {
+    CREATE TABLE doc(id INTEGER PRIMARY KEY, title TEXT, emb F32_BLOB(3));
+    CREATE INDEX doc_emb ON doc(libsql_vector_idx(emb));
+    INSERT INTO doc(title, emb) VALUES
+      ('a', vector32('[1,0,0]')), ('b', vector32('[0,1,0]')), ('c', vector32('[0,0,1]'));
+  }
+}
+
+# The index and the table keep working: search, insert, delete and integrity
+proc doc_works {} {
+  db eval {
+    SELECT group_concat(id) FROM vector_top_k('doc_emb', vector32('[0.9,0.1,0]'), 3);
+    INSERT INTO doc(title, emb) VALUES ('d', vector32('[1,1,0]'));
+    DELETE FROM doc WHERE title = 'd';
+    PRAGMA integrity_check;
+  }
+}
+
+do_test 1.0 { setup_doc } {}
+do_execsql_test 1.1 {
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc_emb%';
+} {doc_emb_shadow,doc_emb_shadow_idx,doc_emb}
+
+# EXPLAIN and EXPLAIN QUERY PLAN do not change the database
+do_test 2.1 { db eval { EXPLAIN DROP INDEX doc_emb } ; set x done } {done}
+do_test 2.2 { db eval { EXPLAIN QUERY PLAN DROP INDEX doc_emb } ; set x done } {done}
+do_test 2.3 { db eval { EXPLAIN QUERY PLAN DROP TABLE doc } ; set x done } {done}
+do_test 2.4 { db eval { EXPLAIN DROP TABLE doc } ; set x done } {done}
+do_execsql_test 2.5 {
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc_emb%';
+  SELECT count(*) FROM libsql_vector_meta_shadow;
+} {doc_emb_shadow,doc_emb_shadow_idx,doc_emb 1}
+do_test 2.6 { doc_works } {1,2,3 ok}
+
+# A DROP TABLE that fails leaves the index as it was
+do_execsql_test 3.1 {
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE note(doc_id INTEGER REFERENCES doc(id));
+  INSERT INTO note VALUES (1);
+}
+do_catchsql_test 3.2 {
+  DROP TABLE doc;
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test 3.3 {
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc_emb%';
+} {doc_emb_shadow,doc_emb_shadow_idx,doc_emb}
+do_test 3.4 { doc_works } {1,2,3 ok}
+do_execsql_test 3.5 {
+  DROP TABLE note;
+  PRAGMA foreign_keys = OFF;
+}
+
+# A DROP INDEX that is rolled back leaves the index as it was
+do_execsql_test 4.1 {
+  BEGIN;
+  DROP INDEX doc_emb;
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc%';
+  ROLLBACK;
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc_emb%';
+} {doc doc_emb_shadow,doc_emb_shadow_idx,doc_emb}
+do_test 4.2 { doc_works } {1,2,3 ok}
+
+# Dropping the index drops its shadow table and its parameters
+do_execsql_test 5.1 {
+  DROP INDEX doc_emb;
+  SELECT group_concat(name) FROM sqlite_schema WHERE name LIKE 'doc%';
+  SELECT count(*) FROM libsql_vector_meta_shadow;
+  PRAGMA integrity_check;
+} {doc 0 ok}
+do_execsql_test 5.2 {
+  INSERT INTO doc(title) VALUES ('x');
+  SELECT count(*) FROM doc;
+} {4}
+
+# The index can be created again
+do_execsql_test 5.3 {
+  UPDATE doc SET emb = vector32('[1,0,0]') WHERE title = 'x';
+  CREATE INDEX doc_emb ON doc(libsql_vector_idx(emb));
+  SELECT count(*) FROM vector_top_k('doc_emb', vector32('[0.9,0.1,0]'), 4);
+  PRAGMA integrity_check;
+} {4 ok}
+
+# Dropping the table drops the shadow tables and parameters of all its indexes
+do_execsql_test 6.1 {
+  CREATE TABLE d2(id INTEGER PRIMARY KEY, a F32_BLOB(3), b F32_BLOB(3));
+  CREATE INDEX d2_a ON d2(libsql_vector_idx(a));
+  CREATE INDEX d2_b ON d2(libsql_vector_idx(b));
+  INSERT INTO d2(a, b) VALUES (vector32('[1,0,0]'), vector32('[0,1,0]'));
+  SELECT count(*) FROM libsql_vector_meta_shadow;
+  DROP TABLE d2;
+  SELECT count(*) FROM sqlite_schema WHERE name LIKE 'd2%';
+  SELECT count(*) FROM libsql_vector_meta_shadow;
+  PRAGMA integrity_check;
+} {3 0 1 ok}
+do_execsql_test 6.2 {
+  DROP TABLE doc;
+  SELECT group_concat(name) FROM sqlite_schema;
+  SELECT count(*) FROM libsql_vector_meta_shadow;
+  PRAGMA integrity_check;
+} {libsql_vector_meta_shadow 0 ok}
+
+# Index in an attached database
+reset_db
+forcedelete test.db2
+do_execsql_test 7.1 {
+  ATTACH 'test.db2' AS aux;
+  CREATE TABLE aux.doc(id INTEGER PRIMARY KEY, emb F32_BLOB(3));
+  CREATE INDEX aux.doc_emb ON doc(libsql_vector_idx(emb));
+  INSERT INTO aux.doc(emb) VALUES (vector32('[1,0,0]'));
+}
+do_test 7.2 { db eval { EXPLAIN DROP INDEX aux.doc_emb } ; set x done } {done}
+do_execsql_test 7.3 {
+  SELECT group_concat(name) FROM aux.sqlite_schema;
+} {doc,libsql_vector_meta_shadow,doc_emb_shadow,doc_emb_shadow_idx,doc_emb}
+do_execsql_test 7.4 {
+  DROP INDEX aux.doc_emb;
+  SELECT group_concat(name) FROM aux.sqlite_schema;
+  SELECT count(*) FROM aux.libsql_vector_meta_shadow;
+} {doc,libsql_vector_meta_shadow 0}
+
+finish_test
