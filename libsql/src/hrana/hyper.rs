@@ -6,16 +6,24 @@ use crate::hrana::transaction::{HttpTransaction, TxScopeCounter};
 use crate::hrana::{bind_params, unwrap_err, HranaError, HttpSend, Result};
 use crate::params::Params;
 use crate::transaction::Tx;
-use crate::util::ConnectorService;
+use crate::util::{ConnectorService, Socket};
 use crate::{Error, Rows, Statement};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{Stream, TryStreamExt};
-use http::header::AUTHORIZATION;
-use http::{HeaderValue, StatusCode};
-use hyper::body::HttpBody;
-use std::io::ErrorKind;
+use http1::header::AUTHORIZATION;
+use http1::{HeaderValue, StatusCode};
+use http_body_util::{BodyExt, BodyStream, Full};
+use hyper1::body::Body as _;
+use hyper_util::client::legacy::connect::{
+    Connected as LegacyConnected, Connection as LegacyConnection,
+};
+use hyper_util::client::legacy::Client as LegacyClient;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::StmtResultRows;
@@ -24,7 +32,10 @@ pub type ByteStream = Box<dyn Stream<Item = std::io::Result<Bytes>> + Send + Syn
 
 #[derive(Clone, Debug)]
 pub struct HttpSender {
-    inner: hyper::Client<ConnectorService, hyper::Body>,
+    // Uses hyper >= 1.13 (which includes hyperium/hyper#4247) so an HTTP/1.1
+    // connection with a streaming response body cannot report ready and be
+    // returned to the idle pool before the body finishes.
+    inner: LegacyClient<LegacyConnector, Full<Bytes>>,
     version: HeaderValue,
     namespace: Option<HeaderValue>,
     #[cfg(any(feature = "remote", feature = "sync"))]
@@ -45,7 +56,7 @@ impl HttpSender {
         let version = HeaderValue::try_from(format!("libsql-remote-{ver}")).unwrap();
         let namespace = namespace.map(|v| HeaderValue::try_from(v).unwrap());
 
-        let inner = hyper::Client::builder().build(connector);
+        let inner = LegacyClient::builder(TokioExecutor::new()).build(LegacyConnector(connector));
         Self {
             inner,
             version,
@@ -61,7 +72,7 @@ impl HttpSender {
         auth: Arc<str>,
         body: String,
     ) -> Result<super::HttpBody<ByteStream>> {
-        let mut req_builder = hyper::Request::post(url.as_ref())
+        let mut req_builder = http1::Request::post(url.as_ref())
             .header(AUTHORIZATION, auth.as_ref())
             .header("x-libsql-client-version", self.version.clone());
 
@@ -76,34 +87,125 @@ impl HttpSender {
         }
 
         let req = req_builder
-            .body(hyper::Body::from(body))
+            .body(Full::new(Bytes::from(body)))
             .map_err(|err| HranaError::Http(format!("{:?}", err)))?;
 
-        let resp = self.inner.request(req).await.map_err(HranaError::from)?;
+        let resp = self
+            .inner
+            .request(req)
+            .await
+            .map_err(|err| HranaError::Http(err.to_string()))?;
 
         let status = resp.status();
         if status != StatusCode::OK {
-            let body = hyper::body::to_bytes(resp.into_body())
+            let body = resp
+                .into_body()
+                .collect()
                 .await
-                .map_err(HranaError::from)?;
+                .map_err(|err| HranaError::Http(err.to_string()))?
+                .to_bytes();
             let body = String::from_utf8(body.into()).unwrap();
             return Err(HranaError::Api(format!("status={}, body={}", status, body)));
         }
 
-        let body: super::HttpBody<ByteStream> = if resp.is_end_stream() {
-            let body = hyper::body::to_bytes(resp.into_body())
+        let body: super::HttpBody<ByteStream> = if resp.body().is_end_stream() {
+            let body = resp
+                .into_body()
+                .collect()
                 .await
-                .map_err(HranaError::from)?;
+                .map_err(|err| HranaError::Http(err.to_string()))?
+                .to_bytes();
             super::HttpBody::from(body)
         } else {
-            let stream = resp
-                .into_body()
-                .into_stream()
-                .map_err(|e| std::io::Error::new(ErrorKind::Other, e));
+            let stream = BodyStream::new(resp.into_body())
+                .try_filter_map(|frame| futures::future::ready(Ok(frame.into_data().ok())))
+                .map_err(io::Error::other);
             super::HttpBody::Stream(Box::new(stream))
         };
 
         Ok(body)
+    }
+}
+
+/// Bridges `libsql`'s http 0.2 `ConnectorService` into `hyper-util`'s http 1
+/// `Connect` service without changing the public connector API.
+#[derive(Clone, Debug)]
+struct LegacyConnector(ConnectorService);
+
+impl tower::Service<http1::Uri> for LegacyConnector {
+    type Response = LegacySocket;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = BoxFuture<'static, std::result::Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: http1::Uri) -> Self::Future {
+        let uri: http::Uri = match dst.to_string().parse() {
+            Ok(uri) => uri,
+            Err(err) => return Box::pin(async move { Err(Box::new(err) as Self::Error) }),
+        };
+        let fut = self.0.call(uri);
+        Box::pin(async move {
+            let socket = fut.await?;
+            Ok(LegacySocket(TokioIo::new(socket)))
+        })
+    }
+}
+
+/// Bridges `libsql`'s hyper 0.14 `Socket` into hyper 1's `Read`/`Write` and
+/// `hyper-util`'s `Connection` trait.
+struct LegacySocket(TokioIo<Box<dyn Socket>>);
+
+impl LegacyConnection for LegacySocket {
+    fn connected(&self) -> LegacyConnected {
+        let old = hyper::client::connect::Connection::connected(self.0.inner());
+        let mut connected = LegacyConnected::new().proxy(old.is_proxied());
+        if old.is_negotiated_h2() {
+            connected = connected.negotiated_h2();
+        }
+        connected
+    }
+}
+
+impl hyper1::rt::Read for LegacySocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper1::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl hyper1::rt::Write for LegacySocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        hyper1::rt::Write::is_write_vectored(&self.0)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
     }
 }
 
@@ -442,5 +544,180 @@ impl Conn for HranaStream<HttpSender> {
 
     async fn reset(&self) {
         self.reset().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::Socket;
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+
+    struct DuplexSocket {
+        io: DuplexStream,
+        exhaust_coop_on_read: Arc<AtomicBool>,
+    }
+
+    impl hyper::client::connect::Connection for DuplexSocket {
+        fn connected(&self) -> hyper::client::connect::Connected {
+            hyper::client::connect::Connected::new()
+        }
+    }
+
+    impl AsyncRead for DuplexSocket {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.exhaust_coop_on_read.swap(false, Ordering::SeqCst) {
+                // Drain Tokio's per-poll cooperative budget so the immediately
+                // following `mpsc::UnboundedReceiver::poll_recv` in hyper's
+                // HTTP/1 dispatcher returns `Pending` even with a request queued.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                loop {
+                    let _ = tx.send(());
+                    if rx.poll_recv(cx).is_pending() {
+                        break;
+                    }
+                }
+            }
+            std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for DuplexSocket {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    async fn serve_connection(mut io: DuplexStream) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read = 0;
+            while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                match io.read(&mut buf[read..]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => read += n,
+                }
+            }
+            let req = std::str::from_utf8(&buf[..read]).unwrap_or("");
+            if req.starts_with("POST /stream ") {
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "transfer-encoding: chunked\r\n",
+                    "\r\n",
+                    "4\r\nrow1\r\n",
+                );
+                if io.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Hold the streaming response open until the client closes it.
+                let mut drain = [0u8; 64];
+                let _ = io.read(&mut drain).await;
+                return;
+            } else {
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "content-length: 2\r\n",
+                    "\r\n",
+                    "ok",
+                );
+                if io.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_response_connection_is_not_reused_while_open() {
+        let exhaust_coop = Arc::new(AtomicBool::new(false));
+        let exhaust_for_conn = exhaust_coop.clone();
+        let connector = ConnectorService::new(tower::service_fn(move |_uri: http::Uri| {
+            let exhaust_coop_on_read = exhaust_for_conn.clone();
+            async move {
+                let (client, server) = tokio::io::duplex(4096);
+                tokio::spawn(serve_connection(server));
+                Ok::<Box<dyn Socket>, Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                    DuplexSocket {
+                        io: client,
+                        exhaust_coop_on_read,
+                    },
+                ))
+            }
+        }));
+
+        let sender = HttpSender::new(
+            connector,
+            None,
+            None,
+            #[cfg(any(feature = "remote", feature = "sync"))]
+            None,
+        );
+        let short_url: Arc<str> = "http://localhost/short".into();
+        let stream_url: Arc<str> = "http://localhost/stream".into();
+        let auth: Arc<str> = "".into();
+
+        // Warm one keep-alive connection and return it to the idle pool.
+        let mut body = sender
+            .http_send(short_url.clone(), auth.clone(), String::new())
+            .await
+            .unwrap();
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        // Arm coop exhaustion so the dispatcher's next `poll_read` exhausts
+        // its budget right before polling the request queue for `/stream`.
+        // On hyper < 1.13, this leaves a stale `want` flag and causes the
+        // streaming connection to be returned to the idle pool immediately.
+        exhaust_coop.store(true, Ordering::SeqCst);
+
+        let open_stream = sender
+            .http_send(stream_url.clone(), auth.clone(), String::new())
+            .await
+            .unwrap();
+        assert!(
+            !exhaust_coop.load(Ordering::SeqCst),
+            "expected dispatcher to poll read before dequeuing /stream"
+        );
+
+        // A follow-up request while `open_stream` is still unread must not be
+        // dispatched onto `open_stream`'s busy connection.
+        let mut next = tokio::time::timeout(
+            Duration::from_secs(2),
+            sender.http_send(short_url.clone(), auth.clone(), String::new()),
+        )
+        .await
+        .expect("follow-up request hung behind unread streaming response")
+        .unwrap();
+        while let Some(chunk) = next.next().await {
+            chunk.unwrap();
+        }
+
+        drop(open_stream);
     }
 }
