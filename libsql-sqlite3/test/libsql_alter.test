@@ -57,5 +57,69 @@ do_test libsql_alter-err.3 {
   catchsql { ALTER TABLE t3 ALTER COLUMN y TO y GENERATED ALWAYS AS (2 * x) VIRTUAL; }
 } {1 {error in adding y GENERATED ALWAYS AS (2 * x) VIRTUAL to t3: GENERATED constraint cannot be altered}}
 
-finish_test
+# Changing the collation of a column that an index inherits it from would
+# leave the b-tree in its old order, so it is refused.
+reset_db
+do_execsql_test libsql_alter-collate.1 {
+  CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT UNIQUE);
+  INSERT INTO users(email) VALUES('bob@x.org'), ('alice@x.org'), ('Carol@x.org');
+} {}
+do_catchsql_test libsql_alter-collate.2 {
+  ALTER TABLE users ALTER COLUMN email TO email TEXT COLLATE NOCASE UNIQUE;
+} {1 {error in adding email TEXT COLLATE NOCASE UNIQUE to users: COLLATE of an indexed column cannot be altered}}
+do_execsql_test libsql_alter-collate.3 {
+  PRAGMA integrity_check;
+  SELECT sql FROM sqlite_master WHERE name = 'users';
+} {ok {CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT UNIQUE)}}
 
+do_execsql_test libsql_alter-collate.4 {
+  CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+  CREATE INDEX t1_name ON t1(name);
+} {}
+do_catchsql_test libsql_alter-collate.5 {
+  ALTER TABLE t1 ALTER COLUMN name TO name TEXT COLLATE NOCASE;
+} {1 {error in adding name TEXT COLLATE NOCASE to t1: COLLATE of an indexed column cannot be altered}}
+
+do_execsql_test libsql_alter-collate.6 {
+  CREATE TABLE w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+} {}
+do_catchsql_test libsql_alter-collate.7 {
+  ALTER TABLE w ALTER COLUMN k TO k TEXT COLLATE NOCASE PRIMARY KEY;
+} {1 {error in adding k TEXT COLLATE NOCASE PRIMARY KEY to w: COLLATE of an indexed column cannot be altered}}
+
+# Dropping a collation is refused for the same reason.
+do_execsql_test libsql_alter-collate.8 {
+  CREATE TABLE t2(c TEXT COLLATE NOCASE);
+  CREATE INDEX t2_c ON t2(c);
+} {}
+do_catchsql_test libsql_alter-collate.9 {
+  ALTER TABLE t2 ALTER COLUMN c TO c TEXT;
+} {1 {error in adding c TEXT to t2: COLLATE of an indexed column cannot be altered}}
+
+# These are still allowed: the collation stays the same, the column is not
+# indexed, the index has its own COLLATE clause, or the COLLATE is part of an
+# expression.
+do_execsql_test libsql_alter-collate.10 {
+  ALTER TABLE t2 ALTER COLUMN c TO c TEXT COLLATE NOCASE DEFAULT 'x';
+  SELECT sql FROM sqlite_master WHERE name = 't2';
+} {{CREATE TABLE t2(c TEXT COLLATE NOCASE DEFAULT 'x')}}
+do_execsql_test libsql_alter-collate.11 {
+  CREATE TABLE t3(a TEXT, b TEXT);
+  CREATE INDEX t3_b ON t3(b);
+  ALTER TABLE t3 ALTER COLUMN a TO a TEXT COLLATE NOCASE;
+  SELECT sql FROM sqlite_master WHERE name = 't3';
+} {{CREATE TABLE t3(a TEXT COLLATE NOCASE, b TEXT)}}
+do_execsql_test libsql_alter-collate.12 {
+  CREATE TABLE t4(c TEXT);
+  CREATE INDEX t4_c ON t4(c COLLATE RTRIM);
+  ALTER TABLE t4 ALTER COLUMN c TO c TEXT COLLATE NOCASE;
+  SELECT sql FROM sqlite_master WHERE name = 't4';
+} {{CREATE TABLE t4(c TEXT COLLATE NOCASE)}}
+do_execsql_test libsql_alter-collate.13 {
+  CREATE TABLE t5(c TEXT);
+  CREATE INDEX t5_c ON t5(c);
+  ALTER TABLE t5 ALTER COLUMN c TO c TEXT DEFAULT ('a' COLLATE NOCASE);
+  SELECT sql FROM sqlite_master WHERE name = 't5';
+} {{CREATE TABLE t5(c TEXT DEFAULT ('a' COLLATE NOCASE))}}
+
+finish_test
