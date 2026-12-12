@@ -7,6 +7,8 @@ source $testdir/tester.tcl
 #
 # libsql_alter-ok.*: Test that ALTER COLUMN correctly modifies the CREATE TABLE sql.
 # libsql_alter-err.*: Test error messages.
+# libsql_alter-rows.*: Test that new NOT NULL and CHECK constraints are
+#                      checked against existing rows.
 #
 
 do_test libsql_alter-ok.1 {
@@ -56,6 +58,60 @@ do_test libsql_alter-err.3 {
   execsql { CREATE TABLE t3(x, y); }
   catchsql { ALTER TABLE t3 ALTER COLUMN y TO y GENERATED ALWAYS AS (2 * x) VIRTUAL; }
 } {1 {error in adding y GENERATED ALWAYS AS (2 * x) VIRTUAL to t3: GENERATED constraint cannot be altered}}
+
+reset_db
+do_execsql_test libsql_alter-rows.1 {
+  CREATE TABLE items(id INT PRIMARY KEY, price INT, qty INT NOT NULL DEFAULT 1);
+  INSERT INTO items VALUES(1, NULL, 5);
+}
+
+do_catchsql_test libsql_alter-rows.2 {
+  ALTER TABLE items ALTER COLUMN price TO price INT NOT NULL;
+} {1 {NOT NULL constraint failed}}
+
+do_catchsql_test libsql_alter-rows.3 {
+  ALTER TABLE items ALTER COLUMN qty TO qty INT NOT NULL DEFAULT 1 CHECK (qty >= 50);
+} {1 {CHECK constraint failed}}
+
+do_execsql_test libsql_alter-rows.4 {
+  SELECT sql FROM sqlite_master WHERE name = 'items';
+  SELECT id FROM items WHERE price IS NULL;
+  PRAGMA integrity_check;
+} {{CREATE TABLE items(id INT PRIMARY KEY, price INT, qty INT NOT NULL DEFAULT 1)} 1 ok}
+
+do_execsql_test libsql_alter-rows.5 {
+  UPDATE items SET price = 10;
+  ALTER TABLE items ALTER COLUMN price TO price INT NOT NULL;
+  ALTER TABLE items ALTER COLUMN qty TO qty INT NOT NULL DEFAULT 1 CHECK (qty >= 5);
+  SELECT sql FROM sqlite_master WHERE name = 'items';
+  PRAGMA integrity_check;
+} {{CREATE TABLE items(id INT PRIMARY KEY, price INT NOT NULL, qty INT NOT NULL DEFAULT 1 CHECK (qty >= 5))} ok}
+
+do_execsql_test libsql_alter-rows.6 {
+  CREATE TABLE empty(x);
+  ALTER TABLE empty ALTER COLUMN x TO x NOT NULL CHECK (x > 0);
+  SELECT sql FROM sqlite_master WHERE name = 'empty';
+} {{CREATE TABLE empty(x NOT NULL CHECK (x > 0))}}
+
+do_execsql_test libsql_alter-rows.7 {
+  CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID;
+  INSERT INTO w VALUES(1, NULL);
+  CREATE TEMP TABLE tt(a, b);
+  INSERT INTO tt VALUES(1, -1);
+}
+
+do_catchsql_test libsql_alter-rows.8 {
+  ALTER TABLE w ALTER COLUMN b TO b NOT NULL;
+} {1 {NOT NULL constraint failed}}
+
+do_catchsql_test libsql_alter-rows.9 {
+  ALTER TABLE tt ALTER COLUMN b TO b CHECK (b >= 0);
+} {1 {CHECK constraint failed}}
+
+do_execsql_test libsql_alter-rows.10 {
+  SELECT sql FROM sqlite_master WHERE name = 'w';
+  SELECT sql FROM sqlite_temp_master WHERE name = 'tt';
+} {{CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID} {CREATE TABLE tt(a, b)}}
 
 finish_test
 
