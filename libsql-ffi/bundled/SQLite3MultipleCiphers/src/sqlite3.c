@@ -119297,6 +119297,25 @@ SQLITE_PRIVATE void sqlite3AlterRenameColumn(
 }
 
 /*
+** Return true if the column definition zDef contains a CHECK constraint,
+** or a NOT NULL constraint when bNotNull is false (the column is not
+** already NOT NULL). Rows already stored in the table may violate them.
+*/
+static int alterColumnAddsConstraint(const char *zDef, int bNotNull){
+  int ePrev = 0;
+  while( zDef[0] ){
+    int eType;
+    int n = sqlite3GetToken((const u8*)zDef, &eType);
+    if( n<=0 ) break;
+    if( eType==TK_CHECK ) return 1;
+    if( eType==TK_NULL && ePrev==TK_NOT && !bNotNull ) return 1;
+    if( eType!=TK_SPACE ) ePrev = eType;
+    zDef += n;
+  }
+  return 0;
+}
+
+/*
 ** Handles the following parser reduction:
 **
 **  cmd ::= ALTER TABLE pSrc ALTER COLUMN pOld TO pNew
@@ -119382,6 +119401,21 @@ void libsqlAlterAlterColumn(
   /* Drop and reload the database schema. */
   renameReloadSchema(pParse, iSchema, INITFLAG_AlterRename);
   renameTestSchema(pParse, zDb, iSchema==1, "after update", 1);
+
+  /* Existing rows are not rewritten, so verify that they satisfy any
+  ** NOT NULL or CHECK constraint added by the new column definition */
+  if( alterColumnAddsConstraint(zNew, pTab->aCol[iCol].notNull) ){
+    sqlite3NestedParse(pParse,
+      "SELECT CASE WHEN quick_check GLOB 'CHECK*'"
+      " THEN raise(ABORT,'CHECK constraint failed')"
+      " ELSE raise(ABORT,'NOT NULL constraint failed')"
+      " END"
+      "  FROM pragma_quick_check(%Q,%Q)"
+      " WHERE quick_check GLOB 'CHECK*'"
+      " OR quick_check GLOB 'NULL*'",
+      pTab->zName, zDb
+    );
+  }
 
  exit_update_column:
   sqlite3SrcListDelete(db, pSrc);
