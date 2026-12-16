@@ -1,5 +1,5 @@
 # build sqld
-FROM rust:slim-bookworm as builder
+FROM rust:slim-trixie as builder
 RUN apt update \
     && apt install -y libclang-dev clang \
         build-essential tcl protobuf-compiler file \
@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 
 # official gosu install instruction (https://github.com/tianon/gosu/blob/master/INSTALL.md)
-FROM debian:bookworm-slim as gosu
+FROM debian:trixie-slim as gosu
 ENV GOSU_VERSION 1.17
 RUN set -eux; \
 # save list of currently installed packages for later so we can clean up
@@ -48,14 +48,15 @@ RUN set -eux; \
 	gosu nobody true
 
 # runtime
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt update
 
 EXPOSE 5001 8080
 VOLUME [ "/var/lib/sqld" ]
 
 RUN groupadd --system --gid 666 sqld
-RUN adduser --system --home /var/lib/sqld --uid 666 --gid 666 sqld
+RUN useradd --system --uid 666 --gid 666 --home-dir /var/lib/sqld --shell /usr/sbin/nologin sqld \
+    && install -d -o sqld -g sqld /var/lib/sqld
 WORKDIR /var/lib/sqld
 USER sqld
 
