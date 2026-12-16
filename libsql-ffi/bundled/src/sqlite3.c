@@ -120500,6 +120500,15 @@ static void alterColumnFunc(
   u16 primkey_differs = (iColFlags & COLFLAG_PRIMKEY) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_PRIMKEY);
   u16 unique_differs = (iColFlags & COLFLAG_UNIQUE) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_UNIQUE);
   u16 generated_differs = (iColFlags & COLFLAG_GENERATED) != (pNewTab->aCol[iNewCol].colFlags & COLFLAG_GENERATED);
+#ifndef SQLITE_OMIT_GENERATED_COLUMNS
+  // Changing the expression would leave stale STORED values and index entries behind
+  if (!generated_differs && (iColFlags & COLFLAG_GENERATED)) {
+    Table *pOldTab = sParse.pNewTable;
+    generated_differs = sqlite3ExprCompare(0,
+        sqlite3ColumnExpr(pOldTab, &pOldTab->aCol[iCol]),
+        sqlite3ColumnExpr(pNewTab, &pNewTab->aCol[iNewCol]), -1) != 0;
+  }
+#endif
   renameParseCleanup(&sPostAlterParse);
 
   if (primkey_differs) {

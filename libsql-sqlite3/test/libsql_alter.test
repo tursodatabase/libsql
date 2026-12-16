@@ -57,5 +57,62 @@ do_test libsql_alter-err.3 {
   catchsql { ALTER TABLE t3 ALTER COLUMN y TO y GENERATED ALWAYS AS (2 * x) VIRTUAL; }
 } {1 {error in adding y GENERATED ALWAYS AS (2 * x) VIRTUAL to t3: GENERATED constraint cannot be altered}}
 
+# libsql_alter-gen.*: The expression of a generated column cannot be changed,
+# existing STORED values and index entries would keep the old result.
+#
+reset_db
+do_test libsql_alter-gen.1 {
+  execsql {
+    CREATE TABLE items(id INT PRIMARY KEY, qty INT NOT NULL, total INT GENERATED ALWAYS AS (qty * 2) STORED);
+    INSERT INTO items(id, qty) VALUES (1, 5);
+  }
+  catchsql { ALTER TABLE items ALTER COLUMN total TO total INT GENERATED ALWAYS AS (qty * 10) STORED; }
+} {1 {error in adding total INT GENERATED ALWAYS AS (qty * 10) STORED to items: GENERATED constraint cannot be altered}}
+
+do_test libsql_alter-gen.2 {
+  execsql {
+    INSERT INTO items(id, qty) VALUES (2, 5);
+    SELECT id, qty, total FROM items ORDER BY id;
+  }
+} {1 5 10 2 5 10}
+
+do_test libsql_alter-gen.3 {
+  execsql {
+    CREATE TABLE items_v(id INT PRIMARY KEY, qty INT NOT NULL, total INT GENERATED ALWAYS AS (qty * 2) VIRTUAL);
+    CREATE INDEX idx_total ON items_v(total);
+    INSERT INTO items_v(id, qty) VALUES (1, 5), (2, 3);
+  }
+  catchsql { ALTER TABLE items_v ALTER COLUMN total TO total INT GENERATED ALWAYS AS (qty * 10) VIRTUAL; }
+} {1 {error in adding total INT GENERATED ALWAYS AS (qty * 10) VIRTUAL to items_v: GENERATED constraint cannot be altered}}
+
+do_test libsql_alter-gen.4 {
+  execsql {
+    INSERT INTO items_v(id, qty) VALUES (3, 5);
+    SELECT id, total FROM items_v WHERE total = 10 ORDER BY id;
+  }
+} {1 10 3 10}
+
+do_test libsql_alter-gen.5 {
+  execsql { SELECT id, total FROM items_v WHERE +total = 10 ORDER BY id; }
+} {1 10 3 10}
+
+do_test libsql_alter-gen.6 {
+  execsql { PRAGMA integrity_check; }
+} {ok}
+
+do_test libsql_alter-gen.7 {
+  execsql { SELECT sql FROM sqlite_master WHERE name IN ('items', 'items_v') ORDER BY name; }
+} {{CREATE TABLE items(id INT PRIMARY KEY, qty INT NOT NULL, total INT GENERATED ALWAYS AS (qty * 2) STORED)} {CREATE TABLE items_v(id INT PRIMARY KEY, qty INT NOT NULL, total INT GENERATED ALWAYS AS (qty * 2) VIRTUAL)}}
+
+do_test libsql_alter-gen.8 {
+  execsql { CREATE TABLE t4(a, b GENERATED ALWAYS AS (a + 1)); }
+  catchsql { ALTER TABLE t4 ALTER COLUMN b TO b GENERATED ALWAYS AS (a + 2); }
+} {1 {error in adding b GENERATED ALWAYS AS (a + 2) to t4: GENERATED constraint cannot be altered}}
+
+do_test libsql_alter-gen.9 {
+  execsql { ALTER TABLE t4 ALTER COLUMN b TO b GENERATED ALWAYS AS (a+1); }
+  execsql { SELECT sql FROM sqlite_master WHERE name = 't4'; }
+} {{CREATE TABLE t4(a, b GENERATED ALWAYS AS (a+1))}}
+
 finish_test
 
