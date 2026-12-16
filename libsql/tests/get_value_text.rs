@@ -36,10 +36,7 @@ async fn get_value_preserves_embedded_nul_in_text() {
 async fn get_value_rejects_malformed_utf8_without_panicking() {
     let conn = setup().await;
 
-    let mut rows = conn
-        .query("SELECT CAST(x'80' AS TEXT)", ())
-        .await
-        .unwrap();
+    let mut rows = conn.query("SELECT CAST(x'80' AS TEXT)", ()).await.unwrap();
     let row = rows.next().await.unwrap().unwrap();
     let err = row.get_value(0).unwrap_err();
     assert!(
