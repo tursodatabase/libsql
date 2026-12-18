@@ -8,11 +8,7 @@ async fn main() {
             "".to_string()
         });
 
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build();
+        let https = libsql::tls::HttpsConnector::with_webpki_roots();
 
         Builder::new_remote(url, token)
             .connector(https)
