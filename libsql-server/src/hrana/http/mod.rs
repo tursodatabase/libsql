@@ -68,7 +68,10 @@ impl Server {
             err.downcast::<StreamError>()
                 .map(|err| stream_error_response(err, encoding))
         })
-        .or_else(|err| err.downcast::<ProtocolError>().map(protocol_error_response))
+        .or_else(|err| {
+            err.downcast::<ProtocolError>()
+                .map(|err| protocol_error_response(err, encoding))
+        })
     }
 
     pub(crate) fn stream_state(&self) -> &Mutex<stream::ServerStreamState> {
@@ -240,8 +243,15 @@ async fn read_decode_request<T: DeserializeOwned + prost::Message + Default>(
     }
 }
 
-fn protocol_error_response(err: ProtocolError) -> hyper::Response<hyper::Body> {
-    text_response(hyper::StatusCode::BAD_REQUEST, err.to_string())
+fn protocol_error_response(err: ProtocolError, encoding: Encoding) -> hyper::Response<hyper::Body> {
+    encode_response(
+        hyper::StatusCode::BAD_REQUEST,
+        &proto::Error {
+            message: err.to_string(),
+            code: err.code().into(),
+        },
+        encoding,
+    )
 }
 
 fn stream_error_response(err: StreamError, encoding: Encoding) -> hyper::Response<hyper::Body> {
