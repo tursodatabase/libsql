@@ -2,6 +2,7 @@
 #![allow(deprecated)]
 
 use futures::SinkExt as _;
+use hyper::{header::AUTHORIZATION, StatusCode};
 use libsql::Database;
 use libsql_server::{
     auth::{
@@ -10,6 +11,7 @@ use libsql_server::{
     },
     config::UserApiConfig,
 };
+use serde_json::json;
 use tempfile::tempdir;
 use tokio_stream::StreamExt;
 use tokio_tungstenite::{
@@ -20,6 +22,7 @@ use turmoil::net::TcpStream;
 
 use crate::common::{
     auth::{encode, key_pair},
+    http::Client,
     net::{init_tracing, SimServer, TestServer, TurmoilConnector},
 };
 
@@ -66,6 +69,46 @@ fn http_hrana() {
         let conn = db.connect()?;
 
         conn.execute("create table t(x text)", ()).await?;
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn http_hrana_auth_errors() {
+    let (auth, _) = gen_test_jwt_auth();
+
+    let mut sim = turmoil::Builder::new().build();
+    sim.host("primary", move || make_standalone_server(auth.clone()));
+    sim.client("client", async {
+        let client = Client::new();
+        let url = "http://primary:8080/v3/pipeline";
+        let req = json!({ "requests": [] });
+
+        let resp = client.post(url, &req).await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.json_value().await?,
+            json!({
+                "error": "Unauthorized: `Expected authorization header but none given`",
+                "message": "Unauthorized: `Expected authorization header but none given`",
+                "code": "AUTH_HEADER_NOT_FOUND",
+            })
+        );
+
+        let headers = [(AUTHORIZATION, "Bearer invalid")];
+        let resp = client.post_with_headers(url, &headers, &req).await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.json_value().await?,
+            json!({
+                "error": "Unauthorized: `The JWT is invalid`",
+                "message": "Unauthorized: `The JWT is invalid`",
+                "code": "AUTH_JWT_INVALID",
+            })
+        );
 
         Ok(())
     });
