@@ -19,7 +19,10 @@ concurrency:
 
 jobs:
   make-sqlite3:
-    runs-on: ubuntu-latest
+    # The ubuntu-26.04 image uses amd64v3 packages, whose gcc defaults to
+    # -march=x86-64-v3. The resulting FMA contraction changes the floats
+    # expected by vector-1-conversion-f8 in test/libsql_vector.test (#2320).
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: libsql-sqlite3
