@@ -345,29 +345,6 @@ impl FromValue for String {
     }
 }
 
-impl FromValue for &[u8] {
-    fn from_sql(val: libsql_sys::Value) -> Result<Self> {
-        let ret = val.blob();
-        if ret.is_null() {
-            return Err(Error::NullValue);
-        }
-        let ret = unsafe { std::slice::from_raw_parts(ret as *const u8, val.bytes() as usize) };
-        Ok(ret)
-    }
-}
-
-impl FromValue for &str {
-    fn from_sql(val: libsql_sys::Value) -> Result<Self> {
-        let ret = val.text();
-        if ret.is_null() {
-            return Err(Error::NullValue);
-        }
-        let ret = unsafe { std::ffi::CStr::from_ptr(ret as *const c_char) };
-        let ret = ret.to_str().unwrap();
-        Ok(ret)
-    }
-}
-
 pub struct MappedRows<F> {
     rows: Rows,
     map: F,

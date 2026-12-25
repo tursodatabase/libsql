@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{fmt, path::Path};
 
@@ -138,7 +138,7 @@ impl Stmt for LibsqlStmt {
         let params = params.clone();
         let stmt = self.0.clone();
 
-        stmt.query(&params).map(LibsqlRows).map(Rows::new)
+        stmt.query(&params).map(LibsqlRows::new).map(Rows::new)
     }
 
     async fn run(&self, params: &Params) -> Result<()> {
@@ -188,61 +188,124 @@ impl Tx for LibsqlTx {
     }
 }
 
-pub(crate) struct LibsqlRows(pub(crate) crate::local::Rows);
+pub(crate) struct LibsqlRows {
+    rows: crate::local::Rows,
+    cols: OnceLock<Arc<[Option<String>]>>,
+}
+
+impl LibsqlRows {
+    pub(crate) fn new(rows: crate::local::Rows) -> Self {
+        Self {
+            rows,
+            cols: OnceLock::new(),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl RowsInner for LibsqlRows {
     async fn next(&mut self) -> Result<Option<Row>> {
-        let row = self.0.next()?.map(|r| Row {
-            inner: Box::new(LibsqlRow(r)),
-        });
+        let Some(r) = self.rows.next()? else {
+            return Ok(None);
+        };
 
-        Ok(row)
+        let col_count = self.rows.column_count();
+        let mut values = Vec::with_capacity(col_count.max(0) as usize);
+        for i in 0..col_count {
+            values.push(r.get_value(i)?);
+        }
+
+        let cols = Arc::clone(self.cols.get_or_init(|| {
+            (0..col_count)
+                .map(|i| self.rows.column_name(i).map(str::to_owned))
+                .collect::<Vec<_>>()
+                .into()
+        }));
+
+        Ok(Some(Row {
+            inner: Box::new(LibsqlRow { cols, values }),
+        }))
     }
 }
 
 impl ColumnsInner for LibsqlRows {
     fn column_count(&self) -> i32 {
-        self.0.column_count()
+        self.rows.column_count()
     }
 
     fn column_name(&self, idx: i32) -> Option<&str> {
-        self.0.column_name(idx)
+        self.rows.column_name(idx)
     }
 
     fn column_type(&self, idx: i32) -> Result<ValueType> {
-        self.0.column_type(idx).map(ValueType::from)
+        self.rows.column_type(idx).map(ValueType::from)
     }
 }
 
-struct LibsqlRow(crate::local::Row);
+struct LibsqlRow {
+    cols: Arc<[Option<String>]>,
+    values: Vec<Value>,
+}
+
+impl LibsqlRow {
+    fn value_at(&self, idx: i32) -> Result<&Value> {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.values.get(i))
+            .ok_or(crate::Error::InvalidColumnIndex)
+    }
+}
 
 impl RowInner for LibsqlRow {
     fn column_value(&self, idx: i32) -> Result<Value> {
-        self.0.get_value(idx)
+        self.value_at(idx).cloned()
     }
 
     fn column_str(&self, idx: i32) -> Result<&str> {
-        self.0.get::<&str>(idx)
+        match self.value_at(idx)? {
+            Value::Text(s) => Ok(s.as_str()),
+            _ => Err(crate::Error::InvalidColumnType),
+        }
     }
 }
 
 impl ColumnsInner for LibsqlRow {
     fn column_name(&self, idx: i32) -> Option<&str> {
-        self.0.column_name(idx)
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.cols.get(i))
+            .and_then(|s| s.as_deref())
     }
 
     fn column_type(&self, idx: i32) -> Result<ValueType> {
-        self.0.column_type(idx).map(ValueType::from)
+        Ok(match self.value_at(idx)? {
+            Value::Null => ValueType::Null,
+            Value::Integer(_) => ValueType::Integer,
+            Value::Real(_) => ValueType::Real,
+            Value::Text(_) => ValueType::Text,
+            Value::Blob(_) => ValueType::Blob,
+        })
     }
 
     fn column_count(&self) -> i32 {
-        self.0.stmt.column_count() as i32
+        self.values.len() as i32
     }
 }
 
 impl fmt::Debug for LibsqlRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::result::Result<(), fmt::Error> {
-        self.0.fmt(f)
+        let mut dbg_map = f.debug_map();
+        for (i, value) in self.values.iter().enumerate() {
+            let name = self.cols.get(i).and_then(|s| s.as_deref());
+            dbg_map.key(&name);
+            match value {
+                Value::Null => dbg_map.value(&(ValueType::Null, ())),
+                Value::Integer(v) => dbg_map.value(&(ValueType::Integer, v)),
+                Value::Real(v) => dbg_map.value(&(ValueType::Real, v)),
+                Value::Text(s) => dbg_map.value(&(ValueType::Text, s)),
+                Value::Blob(b) => dbg_map.value(&(ValueType::Blob, b.len())),
+            };
+        }
+        dbg_map.finish()
     }
 }

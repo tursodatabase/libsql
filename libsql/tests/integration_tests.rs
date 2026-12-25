@@ -988,6 +988,148 @@ async fn test_limit_not_supported_on_remote() {
     ));
 }
 
+#[tokio::test]
+async fn row_get_str_survives_next_and_done() {
+    let db = libsql::Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, data TEXT)", ())
+        .await
+        .unwrap();
+    let first = "A".repeat(4096);
+    let second = "B".repeat(65536);
+    conn.execute("INSERT INTO t (id, data) VALUES (1, ?1)", [first.as_str()])
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO t (id, data) VALUES (2, ?1)", [second.as_str()])
+        .await
+        .unwrap();
+
+    let mut rows = conn
+        .query("SELECT data FROM t ORDER BY id", ())
+        .await
+        .unwrap();
+    let row1 = rows.next().await.unwrap().unwrap();
+    let s1 = row1.get_str(0).unwrap();
+    let row2 = rows.next().await.unwrap().unwrap();
+    let s2 = row2.get_str(0).unwrap();
+    assert!(rows.next().await.unwrap().is_none());
+
+    assert_eq!(s1, first);
+    assert_eq!(s2, second);
+    assert_eq!(row1.get::<String>(0).unwrap(), first);
+    assert_eq!(row2.get::<String>(0).unwrap(), second);
+}
+
+#[tokio::test]
+async fn row_get_str_survives_stmt_reset_and_finalize() {
+    let db = libsql::Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, data TEXT)", ())
+        .await
+        .unwrap();
+    let payload = "C".repeat(4096);
+    conn.execute(
+        "INSERT INTO t (id, data) VALUES (1, ?1)",
+        [payload.as_str()],
+    )
+    .await
+    .unwrap();
+
+    let mut stmt = conn
+        .prepare("SELECT data FROM t WHERE id = 1")
+        .await
+        .unwrap();
+    let mut rows = stmt.query(()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let s = row.get_str(0).unwrap();
+    stmt.reset();
+    stmt.finalize();
+    drop(rows);
+    drop(stmt);
+
+    assert_eq!(s, payload);
+}
+
+#[tokio::test]
+async fn rows_into_stream_collect_preserves_distinct_rows() {
+    let db = libsql::Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, data TEXT)", ())
+        .await
+        .unwrap();
+    for i in 1..=5 {
+        conn.execute(
+            "INSERT INTO t (id, data) VALUES (?1, ?2)",
+            (i, format!("row-{i}")),
+        )
+        .await
+        .unwrap();
+    }
+
+    let rows: Vec<_> = conn
+        .query("SELECT id, data FROM t ORDER BY id", ())
+        .await
+        .unwrap()
+        .into_stream()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    for (idx, row) in rows.iter().enumerate() {
+        let expected_id = (idx + 1) as i64;
+        assert_eq!(row.get::<i64>(0).unwrap(), expected_id);
+        assert_eq!(row.get_str(1).unwrap(), format!("row-{expected_id}"));
+        assert_eq!(row.column_name(0), Some("id"));
+        assert_eq!(row.column_name(1), Some("data"));
+        assert_eq!(row.column_count(), 2);
+        assert!(matches!(
+            row.column_type(0).unwrap(),
+            libsql::ValueType::Integer
+        ));
+        assert!(matches!(
+            row.column_type(1).unwrap(),
+            libsql::ValueType::Text
+        ));
+    }
+}
+
+#[tokio::test]
+async fn row_get_str_errors_on_non_text_and_out_of_bounds() {
+    let db = libsql::Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT 42, NULL, 'ok'", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert!(matches!(
+        row.get_str(0),
+        Err(libsql::Error::InvalidColumnType)
+    ));
+    assert!(matches!(
+        row.get_str(1),
+        Err(libsql::Error::InvalidColumnType)
+    ));
+    assert_eq!(row.get_str(2).unwrap(), "ok");
+    assert!(matches!(
+        row.get_str(-1),
+        Err(libsql::Error::InvalidColumnIndex)
+    ));
+    assert!(matches!(
+        row.get_str(3),
+        Err(libsql::Error::InvalidColumnIndex)
+    ));
+}
+
 fn assert_sqlite_error<T>(res: Result<T>, code: i32) {
     match res {
         Ok(_) => panic!("Expected error, got Ok"),
