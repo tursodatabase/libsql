@@ -17,7 +17,8 @@ concurrency:
 
 jobs:
   c-tests:
-    runs-on: ubuntu-latest
+    # ubuntu-26.04's libclang 22 breaks bindgen 0.68 in sqlite3_capi.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: libsql-sqlite3
@@ -41,7 +42,8 @@ jobs:
           make test
 
   rs-tests:
-    runs-on: ubuntu-latest
+    # ubuntu-26.04's libclang 22 breaks bindgen 0.68 in sqlite3_capi.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: libsql-sqlite3
@@ -61,7 +63,8 @@ jobs:
           cargo test --features=loadable_extension
 
   extensions-tests:
-    runs-on: ubuntu-latest
+    # ubuntu-26.04's CMake 4 rejects wabt-sys's cmake_minimum_required.
+    runs-on: ubuntu-24.04
     name: Extensions Tests
 
     steps:
