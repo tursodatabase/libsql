@@ -204,6 +204,9 @@ int sqlite3LookasideUsed(sqlite3 *db, int *pHighwater){
 #ifdef LIBSQL_CUSTOM_PAGER_CODEC
 void *libsql_leak_pager(sqlite3 *db) {
   int i;
+  if( db==NULL || db->aDb==NULL ){
+    return NULL;
+  }
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt ){
