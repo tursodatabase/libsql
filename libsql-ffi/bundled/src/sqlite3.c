@@ -215470,7 +215470,15 @@ static void vectorConvertFrom1Bit(const Vector *pFrom, Vector *pTo){
   }
 }
 
+/* Disable FMA contraction so dequantization produces identical IEEE-754
+** rounding across architectures (e.g. x86-64 vs x86-64-v3 / arm64). */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static void vectorConvertFromF8(const Vector *pFrom, Vector *pTo){
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
   int i;
   u8 *src;
   float alpha, shift;
