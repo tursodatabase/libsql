@@ -241,6 +241,7 @@ void sqlite3BitvecClear(Bitvec *p, u32 i, void *pBuf){
   if( p==0 ) return;
   assert( i>0 );
   i--;
+  if( i>=p->iSize ) return;
   while( p->iDivisor ){
     u32 bin = i/p->iDivisor;
     i = i%p->iDivisor;
