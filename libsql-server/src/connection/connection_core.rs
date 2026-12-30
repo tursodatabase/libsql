@@ -666,6 +666,8 @@ mod test {
             async move {
                 for _ in 0..1000 {
                     let conn = maker.make_connection().await.unwrap();
+                    conn.with_raw(|c| c.busy_timeout(Duration::from_secs(5)))
+                        .unwrap();
                     let pgm = Program::seq(&["BEGIN IMMEDIATE", "INSERT INTO test VALUES (42)"]);
                     let res = conn
                         .execute_program(pgm, ctx.clone(), TestBuilder::default(), None)
