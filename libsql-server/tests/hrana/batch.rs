@@ -89,6 +89,30 @@ fn execute_individual_statements() {
 }
 
 #[test]
+fn connection_state_survives_autocommit_statements() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let db = Database::open_remote_with_connector("http://primary:8080", "", TurmoilConnector)?;
+        let conn = db.connect()?;
+
+        conn.execute("pragma foreign_keys = off", ()).await?;
+        conn.execute("begin", ()).await?;
+        let mut rows = conn.query("pragma foreign_keys", ()).await?;
+
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 0);
+
+        conn.execute("rollback", ()).await?;
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
 fn execute_batch() {
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(1000))
@@ -487,7 +511,7 @@ fn server_restart_txn_execute_query_invalid_baton() {
 }
 
 #[test]
-fn server_restart_execute_query() {
+fn server_restart_execute_query_invalid_baton() {
     server_restart(|notify, db| async move {
         let conn = db.connect().unwrap();
         conn.execute("select 1;", ()).await.unwrap();
@@ -496,7 +520,8 @@ fn server_restart_execute_query() {
 
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-        conn.query("select 1;", ()).await.unwrap();
+        let err = conn.query("select 1;", ()).await.unwrap_err();
+        assert_snapshot!(err);
 
         Ok(())
     });
@@ -510,9 +535,7 @@ fn server_timeout() {
 
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
 
-        let err = conn.execute("select 1;", ()).await.unwrap_err();
-
-        assert_snapshot!(err);
+        conn.execute("select 1;", ()).await.unwrap();
 
         let conn = db.connect().unwrap();
         conn.execute("select 1;", ()).await.unwrap();

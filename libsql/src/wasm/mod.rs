@@ -29,7 +29,7 @@
 //! ```
 mod rows;
 
-use crate::hrana::transaction::{HttpTransaction, TxScopeCounter};
+use crate::hrana::transaction::HttpTransaction;
 use crate::hrana::unwrap_err;
 use crate::{
     hrana::{connection::HttpConnection, HttpSend},
@@ -82,17 +82,13 @@ where
     pub async fn execute_batch(&self, sql: &str) -> crate::Result<()> {
         let mut stmts = Vec::new();
         let parse = crate::parser::Statement::parse(sql);
-        let mut c = TxScopeCounter::default();
         for s in parse {
             let s = s?;
-            c.count(s.kind);
             stmts.push(Stmt::new(s.stmt, false));
         }
         let stream = self.conn.current_stream();
-        let in_tx_scope = !stream.is_autocommit() || c.begin_tx();
-        let close = !in_tx_scope || c.end_tx();
         let res = stream
-            .batch_inner(Batch::from_iter(stmts), close)
+            .batch_inner(Batch::from_iter(stmts))
             .await
             .map_err(|e| crate::Error::Hrana(e.into()))?;
         unwrap_err(&res)
@@ -157,18 +153,14 @@ where
     pub async fn execute_batch(&self, sql: &str) -> crate::Result<()> {
         let mut statements = Vec::new();
         let stmts = crate::parser::Statement::parse(sql);
-        let mut c = TxScopeCounter::default();
         for s in stmts {
             let s = s?;
-            c.count(s.kind);
             statements.push(crate::hrana::proto::Stmt::new(s.stmt, false));
         }
 
         let stream = self.inner.stream();
-        let in_tx_scope = !stream.is_autocommit() || c.begin_tx();
-        let close = !in_tx_scope || c.end_tx();
         stream
-            .batch_inner(Batch::from_iter(statements), close)
+            .batch_inner(Batch::from_iter(statements))
             .await
             .map_err(|e| crate::Error::Hrana(e.into()))?;
         Ok(())
