@@ -2,10 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use hyper::StatusCode;
 use insta::{assert_json_snapshot, assert_snapshot};
 use libsql::{params, Database};
 use libsql_server::config::UserApiConfig;
-use libsql_server::hrana_proto::{Batch, BatchStep, Stmt};
+use libsql_server::hrana_proto::{self, Batch, BatchStep, Stmt};
+use prost::Message as _;
+use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::common::http::Client;
@@ -399,6 +402,102 @@ fn test_simulate_vector_index_load_from_dump() {
         conn.execute("INSERT INTO libsql_vector_meta_shadow VALUES ('t_idx', x'');", ()).await?;
         conn.execute("INSERT INTO t VALUES (vector('[1,2]')), (vector('[2,3]'));", ()).await?;
         conn.execute("CREATE INDEX t_idx ON t (libsql_vector_idx(v));", ()).await?;
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn baton_errors() {
+    async fn pipeline(
+        client: &Client,
+        baton: &serde_json::Value,
+        requests: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = client
+            .post(
+                "http://primary:8080/v3/pipeline",
+                json!({ "baton": baton, "requests": requests }),
+            )
+            .await
+            .unwrap();
+        (resp.status(), resp.json_value().await.unwrap())
+    }
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let client = Client::new();
+
+        let (_, resp) = pipeline(&client, &json!(null), json!([])).await;
+        let used_baton = resp["baton"].clone();
+        let (_, resp) = pipeline(&client, &used_baton, json!([])).await;
+        let baton = resp["baton"].clone();
+
+        let (status, resp) = pipeline(&client, &used_baton, json!([])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp,
+            json!({
+                "message": "Received a baton that has already been used",
+                "code": "BATON_REUSED",
+            })
+        );
+
+        let requests = json!([{ "type": "close" }, { "type": "get_autocommit" }]);
+        let (status, resp) = pipeline(&client, &baton, requests).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp,
+            json!({
+                "message": "Stream for this baton was closed",
+                "code": "BATON_STREAM_CLOSED",
+            })
+        );
+
+        let (status, resp) = pipeline(&client, &baton, json!([])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp,
+            json!({
+                "message": "Received an invalid baton",
+                "code": "BATON_INVALID",
+            })
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn baton_error_protobuf() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let body = hrana_proto::PipelineReqBody {
+            baton: Some("invalid".to_string()),
+            requests: vec![],
+        };
+        let req = hyper::Request::post("http://primary:8080/v3-protobuf/pipeline")
+            .body(hyper::Body::from(body.encode_to_vec()))?;
+
+        let client = hyper::Client::builder().build::<_, hyper::Body>(TurmoilConnector);
+        let resp = client.request(req).await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()["content-type"], "application/x-protobuf");
+
+        let body = hyper::body::to_bytes(resp.into_body()).await?;
+        let err = hrana_proto::Error::decode(body)?;
+        assert_eq!(err.message, "Received an invalid baton");
+        assert_eq!(err.code, "BATON_INVALID");
 
         Ok(())
     });

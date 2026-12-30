@@ -140,14 +140,33 @@ impl AsRef<Self> for Error {
 }
 
 pub trait ResponseError: std::error::Error {
+    /// Machine-readable code of the error, if it has one. The response body is then also a valid
+    /// Hrana `Error` structure.
+    fn code(&self) -> Option<&'static str> {
+        None
+    }
+
     fn format_err(&self, status: StatusCode) -> axum::response::Response {
-        let json = serde_json::json!({ "error": self.to_string() });
+        let message = self.to_string();
+        let json = match self.code() {
+            Some(code) => {
+                serde_json::json!({ "error": &message, "message": &message, "code": code })
+            }
+            None => serde_json::json!({ "error": message }),
+        };
         tracing::error!("HTTP API: {}, {:?}", status, self);
         (status, axum::Json(json)).into_response()
     }
 }
 
-impl ResponseError for Error {}
+impl ResponseError for Error {
+    fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::AuthError(err) => Some(err.code()),
+            _ => None,
+        }
+    }
+}
 
 impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {

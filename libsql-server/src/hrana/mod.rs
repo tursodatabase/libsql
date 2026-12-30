@@ -88,6 +88,17 @@ pub enum ProtocolError {
     NoneStreamRequest,
 }
 
+impl ProtocolError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::BatonInvalid => "BATON_INVALID",
+            Self::BatonReused => "BATON_REUSED",
+            Self::BatonStreamClosed => "BATON_STREAM_CLOSED",
+            _ => "PROTOCOL_ERROR",
+        }
+    }
+}
+
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
