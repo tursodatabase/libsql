@@ -35,10 +35,9 @@ impl Abort {
     fn from_conn<T: Wal + Send + 'static>(conn: &Arc<Mutex<CoreConnection<T>>>) -> Self {
         let conn = Arc::downgrade(conn);
         Self(Arc::new(move || {
-            conn.upgrade()
-                .expect("connection still owns the slot, so it must exist")
-                .lock()
-                .force_rollback();
+            if let Some(conn) = conn.upgrade() {
+                conn.lock().force_rollback();
+            }
         }))
     }
 
@@ -175,15 +174,17 @@ impl ManagedConnectionWalWrapper {
             // Also, such implementation is more aligned with LibSQL/SQLite behaviour where sqlite3WalBeginWriteTransaction
             // immediately abort with SQLITE_BUSY error if it can't acquire WRITE lock (which CHECKPOINT also take before start of the work)
             // and busy handler (e.g. retries) for writes are invoked by SQLite at upper layer of request processing.
-            match *current {
-                Some(Slot {
-                    id,
-                    state: SlotState::Acquired(SlotType::Checkpoint),
-                    ..
-                }) if id != self.id => {
-                    return Err(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY));
+            if !enqueued {
+                match *current {
+                    Some(Slot {
+                        id,
+                        state: SlotState::Acquired(SlotType::Checkpoint),
+                        ..
+                    }) if id != self.id => {
+                        return Err(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             // note, that it's important that we return SQLITE_BUSY error for CHECKPOINT starvation problem before that condition
             // because after we will add something to the write_queue - we can't easily abort execution of acquire() method
@@ -216,30 +217,29 @@ impl ManagedConnectionWalWrapper {
                         let since_started = slot.started_at.elapsed();
                         let deadline = slot.started_at + self.manager.txn_timeout_duration;
                         match slot.state {
-                            SlotState::Acquired(..) => {
-                                if since_started >= self.manager.txn_timeout_duration {
+                            SlotState::Acquired(slot_type) => {
+                                if slot_type != SlotType::Checkpoint
+                                    && since_started >= self.manager.txn_timeout_duration
+                                {
                                     let id = slot.id;
                                     drop(current);
                                     let handle = {
-                                        self.manager
-                                            .inner
-                                            .abort_handle
-                                            .lock()
-                                            .get(&id)
-                                            .unwrap()
-                                            .clone()
+                                        self.manager.inner.abort_handle.lock().get(&id).cloned()
                                     };
                                     // the guard must be dropped before rolling back, or end write txn will
                                     // deadlock
-                                    tracing::debug!("forcing rollback of {id}");
-                                    handle.abort();
+                                    if let Some(handle) = handle {
+                                        tracing::debug!("forcing rollback of {id}");
+                                        handle.abort();
+                                    }
                                     tracing::debug!(line = line!(), "parking");
-                                    parker.park();
+                                    parker.park_timeout(self.manager.txn_timeout_duration);
                                     tracing::debug!(line = line!(), "unparked");
                                 } else {
                                     // otherwise we wait for the txn to timeout, or to be unparked by it
-                                    let deadline =
-                                        slot.started_at + self.manager.inner.txn_timeout_duration;
+                                    let deadline = (slot.started_at
+                                        + self.manager.inner.txn_timeout_duration)
+                                        .max(Instant::now() + Duration::from_millis(1));
                                     drop(current);
                                     tracing::debug!(line = line!(), "parking");
                                     parker.park_deadline(deadline);
@@ -274,7 +274,7 @@ impl ManagedConnectionWalWrapper {
                                         Some(_) => {
                                             drop(current);
                                             tracing::debug!(line = line!(), "parking");
-                                            parker.park();
+                                            parker.park_timeout(self.manager.txn_timeout_duration);
                                             tracing::debug!(line = line!(), "unparked");
                                         }
                                         None => {
@@ -311,7 +311,7 @@ impl ManagedConnectionWalWrapper {
                     Some(_) => {
                         drop(current);
                         tracing::debug!(line = line!(), "parking");
-                        parker.park();
+                        parker.park_timeout(self.manager.txn_timeout_duration);
                         tracing::debug!(line = line!(), "unparked");
                     }
                     None => {
@@ -319,7 +319,8 @@ impl ManagedConnectionWalWrapper {
                             id: self.id,
                             started_at: Instant::now(),
                             state: SlotState::Acquiring,
-                        })
+                        });
+                        break;
                     }
                 },
             }
@@ -462,11 +463,15 @@ impl WrapWal<InnerWal> for ManagedConnectionWalWrapper {
         if mode as i32 >= CheckpointMode::Restart as i32 {
             tracing::debug!("forcing queue sync");
             self.manager.sync_token.fetch_add(1, Ordering::SeqCst);
-            let queue_len = self.manager.write_queue.len();
-            for _ in 0..queue_len {
-                let (id, unparker) = self.manager.write_queue.steal().success().unwrap();
-                tracing::debug!("forcing queue sync for id={id}");
-                unparker.unpark();
+            loop {
+                match self.manager.write_queue.steal() {
+                    Steal::Empty => break,
+                    Steal::Success((id, unparker)) => {
+                        tracing::debug!("forcing queue sync for id={id}");
+                        unparker.unpark();
+                    }
+                    Steal::Retry => (),
+                }
             }
         }
 
@@ -554,5 +559,49 @@ impl WrapWal<InnerWal> for ManagedConnectionWalWrapper {
         self.manager.inner.abort_handle.lock().remove(&self.id);
         tracing::debug!(id = self.id, "closed in {:?}", before.elapsed());
         ret
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueued_waiter_does_not_orphan_queue_during_checkpoint() {
+        let manager = ConnectionManager::new(Duration::from_millis(50));
+        let conn1 = ManagedConnectionWalWrapper::new(manager.clone());
+        let conn2 = ManagedConnectionWalWrapper::new(manager.clone());
+        let conn3 = ManagedConnectionWalWrapper::new(manager.clone());
+
+        conn1.acquire().unwrap();
+        manager.current.lock().as_mut().unwrap().state = SlotState::Acquired(SlotType::WriteTxn);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = conn2.acquire();
+            if res.is_ok() {
+                conn2.release();
+            }
+            let _ = tx.send(res);
+        });
+
+        while manager.write_queue.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Transition to checkpoint and hold past txn_timeout_duration.
+        // Fresh waiters still get SQLITE_BUSY immediately, while already-enqueued
+        // conn2 stays in the queue and acquires once conn1 releases.
+        manager.current.lock().as_mut().unwrap().state = SlotState::Acquired(SlotType::Checkpoint);
+
+        let err = conn3.acquire().unwrap_err();
+        assert_eq!(err.code, ErrorCode::DatabaseBusy);
+
+        std::thread::sleep(Duration::from_millis(70));
+        conn1.release();
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("enqueued waiter deadlocked during checkpoint")
+            .unwrap();
     }
 }
