@@ -296,11 +296,7 @@ impl Stats {
         histogram!("libsql_server_statement_mem_used_bytes", mem_used as f64);
 
         if rows_read >= 10_000 || rows_written >= 1_000 {
-            let sql = if sql.len() >= 512 {
-                &sql[..512]
-            } else {
-                &sql[..]
-            };
+            let sql = sql_log_prefix(&sql);
 
             tracing::info!(
                 "high read ({}) or write ({}) query: {}",
@@ -498,6 +494,14 @@ impl Stats {
     }
 }
 
+fn sql_log_prefix(sql: &str) -> &str {
+    let mut end = sql.len().min(512);
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    &sql[..end]
+}
+
 async fn spawn_stats_thread(
     stats: Weak<Stats>,
     mut receiver: mpsc::Receiver<StatsUpdateMessage>,
@@ -539,4 +543,23 @@ fn next_hour() -> Instant {
         .duration_trunc(chrono::Duration::hours(1))
         .unwrap();
     Instant::now() + (next_hour - utc_now).to_std().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sql_log_prefix;
+
+    #[test]
+    fn sql_log_prefix_respects_utf8_boundaries() {
+        assert_eq!(sql_log_prefix("SELECT 1"), "SELECT 1");
+        let prefix = format!("SELECT '{}", "a".repeat(503));
+        assert_eq!(prefix.len(), 511);
+        assert_eq!(sql_log_prefix(&format!("{prefix}原'")), prefix);
+        assert_eq!(
+            sql_log_prefix(&format!("{prefix}ab'")),
+            format!("{prefix}a")
+        );
+        let exact = format!("{}原", "a".repeat(509));
+        assert_eq!(sql_log_prefix(&format!("{exact}x")), exact);
+    }
 }
