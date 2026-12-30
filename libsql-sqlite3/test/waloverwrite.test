@@ -159,4 +159,46 @@ foreach {tn xtra} {
   db2 close
 }
 
+# Rolling back past the first overwritten WAL frame must also discard its
+# pending checksum rewrite. Otherwise later commits are visible through the
+# live wal-index but are lost when the WAL is recovered from disk.
+foreach pgsz {1024 4096} {
+  reset_db
+  execsql "PRAGMA page_size = $pgsz"
+  do_execsql_test 2.$pgsz.0 {
+    PRAGMA journal_mode = WAL;
+    PRAGMA wal_autocheckpoint = 0;
+    PRAGMA cache_size = -2000;
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE kept(id INTEGER PRIMARY KEY);
+    WITH RECURSIVE n(i) AS (
+      SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000
+    )
+    INSERT INTO t1 SELECT i, printf('%0300d', i) FROM n;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    BEGIN;
+    SAVEPOINT s;
+    UPDATE t1 SET v = replace(v, '0', 'a');
+    UPDATE t1 SET v = replace(v, 'a', 'b') WHERE id BETWEEN 6000 AND 17000;
+    ROLLBACK TO s;
+    RELEASE s;
+    COMMIT;
+    INSERT INTO kept VALUES(1);
+    SELECT count(*) FROM kept;
+  } {wal 0 0 0 0 1}
+
+  do_test 2.$pgsz.1 {
+    forcedelete test.db2 test.db2-wal test.db2-shm
+    forcecopy test.db test.db2
+    forcecopy test.db-wal test.db2-wal
+    sqlite3 db2 test.db2
+    db2 eval {SELECT count(*) FROM kept}
+  } {1}
+
+  do_execsql_test -db db2 2.$pgsz.2 {
+    PRAGMA integrity_check;
+  } {ok}
+  db2 close
+}
+
 finish_test
