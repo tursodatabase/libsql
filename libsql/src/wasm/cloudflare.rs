@@ -17,27 +17,17 @@ impl CloudflareSender {
     }
 
     async fn send(url: Arc<str>, auth: Arc<str>, body: String) -> Result<HttpBody<HttpStream>> {
-        use worker::{
-            CfProperties, Fetch, Headers, Method, Request, RequestInit, RequestRedirect,
-            ResponseBody,
-        };
+        use worker::{Fetch, Method, Request, RequestInit, RequestRedirect, ResponseBody};
 
-        let mut response = Fetch::Request(Request::new_with_init(
-            url.as_ref(),
-            &RequestInit {
-                body: Some(JsValue::from(body)),
-                headers: {
-                    let headers = Headers::new();
-                    headers.append("Authorization", auth.as_ref())?;
-                    headers
-                },
-                cf: CfProperties::new(),
-                method: Method::Post,
-                redirect: RequestRedirect::Follow,
-            },
-        )?)
-        .send()
-        .await?;
+        let mut init = RequestInit::new();
+        init.headers.append("Authorization", auth.as_ref())?;
+        init.with_body(Some(JsValue::from(body)))
+            .with_method(Method::Post)
+            .with_redirect(RequestRedirect::Follow);
+
+        let mut response = Fetch::Request(Request::new_with_init(url.as_ref(), &init)?)
+            .send()
+            .await?;
         if response.status_code() != 200 {
             let body = response.text().await?;
             Err(HranaError::Api(body))
