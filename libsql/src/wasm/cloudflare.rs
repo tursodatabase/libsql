@@ -19,11 +19,13 @@ impl CloudflareSender {
     async fn send(url: Arc<str>, auth: Arc<str>, body: String) -> Result<HttpBody<HttpStream>> {
         use worker::{Fetch, Method, Request, RequestInit, RequestRedirect, ResponseBody};
 
-        let mut init = RequestInit::new();
+        let init = RequestInit {
+            body: Some(JsValue::from(body)),
+            method: Method::Post,
+            redirect: RequestRedirect::Follow,
+            ..RequestInit::new()
+        };
         init.headers.append("Authorization", auth.as_ref())?;
-        init.with_body(Some(JsValue::from(body)))
-            .with_method(Method::Post)
-            .with_redirect(RequestRedirect::Follow);
 
         let mut response = Fetch::Request(Request::new_with_init(url.as_ref(), &init)?)
             .send()
