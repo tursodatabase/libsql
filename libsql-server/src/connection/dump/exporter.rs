@@ -50,9 +50,9 @@ impl<W: Write> DumpState<W> {
                 let table_str = std::str::from_utf8(table)?;
                 writeln!(
                     self.writer,
-                    "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)VALUES('table','{}','{}',0,{});",
-                    table_str,
-                    table_str,
+                    "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)VALUES('table',{},{},0,{});",
+                    Escaped(table_str),
+                    Escaped(table_str),
                     Escaped(std::str::from_utf8(sql)?)
                 )?;
                 continue;
@@ -556,5 +556,20 @@ mod test {
         let dump_output = std::str::from_utf8(&out).unwrap();
 
         assert!(dump_output.contains("''row''"));
+    }
+
+    #[test]
+    fn virtual_table_name_escaping() {
+        let tmp = tempdir().unwrap();
+        let mut conn = Connection::open(tmp.path().join("data")).unwrap();
+
+        conn.execute(r#"CREATE VIRTUAL TABLE "it's" USING fts5(content)"#, ())
+            .unwrap();
+
+        let mut out = Vec::new();
+        export_dump(&mut conn, &mut out, false).unwrap();
+        let dump_output = std::str::from_utf8(&out).unwrap();
+
+        assert!(dump_output.contains("VALUES('table','it''s','it''s',0,"));
     }
 }
