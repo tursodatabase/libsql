@@ -63,6 +63,12 @@ typedef struct {
 extern "C" {
 #endif // __cplusplus
 
+/**
+ * Returns the version of the linked libSQL engine as a static string.
+ * Do not free the returned pointer.
+ */
+const char *libsql_get_version(void);
+
 int libsql_enable_internal_tracing(void);
 
 int libsql_sync(libsql_database_t db, const char **out_err_msg);

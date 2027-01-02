@@ -32,6 +32,13 @@ unsafe fn set_err_msg(msg: String, output: *mut *const std::ffi::c_char) {
     }
 }
 
+/// Returns the version of the linked libSQL engine as a static string.
+/// Do not free the returned pointer.
+#[no_mangle]
+pub extern "C" fn libsql_get_version() -> *const std::ffi::c_char {
+    unsafe { libsql::ffi::libsql_libversion() }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn libsql_enable_internal_tracing() -> std::ffi::c_int {
     if tracing_subscriber::fmt::try_init().is_ok() {
@@ -157,6 +164,14 @@ fn maybe_remove_offline_query_param(url: &str) -> anyhow::Result<Option<String>>
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_libsql_get_version() {
+        let version = libsql_get_version();
+        assert!(!version.is_null());
+        let version = unsafe { std::ffi::CStr::from_ptr(version) };
+        assert_eq!(version.to_bytes_with_nul(), libsql::ffi::LIBSQL_VERSION);
+    }
 
     #[test]
     fn test_remove_offline_query_param() {
