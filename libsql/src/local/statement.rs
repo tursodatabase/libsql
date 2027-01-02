@@ -12,7 +12,6 @@ use std::sync::Arc;
 pub struct Statement {
     pub(crate) conn: Connection,
     pub(crate) inner: Arc<libsql_sys::Statement>,
-    sql: String,
 }
 
 impl Statement {
@@ -29,7 +28,6 @@ impl Statement {
             Ok(stmt) => Ok(Statement {
                 conn,
                 inner: Arc::new(stmt),
-                sql: sql.to_string(),
             }),
             Err(libsql_sys::Error::LibError(_err)) => Err(Error::SqliteFailure(
                 errors::extended_error_code(raw),

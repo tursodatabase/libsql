@@ -169,13 +169,17 @@ impl Connection {
     where
         S: Into<String>,
     {
-        let sql = sql.into();
-        let mut sql = sql.as_str();
+        let mut sql = sql.into();
+        let sql_len = sql.len();
+        // Keep a single nul-terminated copy of the SQL so that `sqlite3_prepare_v2`
+        // parses each remaining slice in place instead of copying it.
+        sql.push('\0');
+        let mut offset = 0;
 
         let mut batch_rows = Vec::new();
 
-        while !sql.is_empty() {
-            let stmt = self.prepare(sql)?;
+        while offset < sql_len {
+            let stmt = Statement::prepare(self.clone(), self.raw, &sql[offset..])?;
 
             let tail = if !stmt.inner.raw_stmt.is_null() {
                 let returned_rows = stmt.step()?;
@@ -253,11 +257,11 @@ impl Connection {
                 stmt.tail()
             };
 
-            if tail == 0 || tail >= sql.len() {
+            if tail == 0 || offset + tail >= sql_len {
                 break;
             }
 
-            sql = &sql[tail..];
+            offset += tail;
         }
 
         Ok(BatchRows::new(batch_rows))
@@ -267,16 +271,20 @@ impl Connection {
     where
         S: Into<String>,
     {
-        let sql = sql.into();
-        let mut sql = sql.as_str();
-        while !sql.is_empty() {
-            let stmt = self.prepare(sql)?;
+        let mut sql = sql.into();
+        let sql_len = sql.len();
+        // Keep a single nul-terminated copy of the SQL so that `sqlite3_prepare_v2`
+        // parses each remaining slice in place instead of copying it.
+        sql.push('\0');
+        let mut offset = 0;
+        while offset < sql_len {
+            let stmt = Statement::prepare(self.clone(), self.raw, &sql[offset..])?;
 
             let tail = stmt.tail();
-            let stmt_sql = if tail == 0 || tail >= sql.len() {
-                sql
+            let stmt_sql = if tail == 0 || offset + tail >= sql_len {
+                &sql[offset..sql_len]
             } else {
-                &sql[..tail]
+                &sql[offset..offset + tail]
             };
             let prefix_count = stmt_sql.chars().take_while(|c| c.is_whitespace()).count();
             let stmt_sql = &stmt_sql[prefix_count..];
@@ -294,11 +302,11 @@ impl Connection {
                 stmt.step()?;
             }
 
-            if tail == 0 || tail >= sql.len() {
+            if tail == 0 || offset + tail >= sql_len {
                 break;
             }
 
-            sql = &sql[tail..];
+            offset += tail;
         }
 
         Ok(())
