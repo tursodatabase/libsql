@@ -25,12 +25,56 @@ impl Statement {
         raw: *mut libsql_sys::ffi::sqlite3,
         sql: &str,
     ) -> Result<Statement> {
+        Self::prepare_inner(conn, raw, sql, None)
+    }
+
+    // The caller adds one NUL to the complete batch buffer. SQLite can then
+    // parse each remaining suffix directly instead of copying it each time.
+    pub(crate) fn prepare_batch(
+        conn: Connection,
+        raw: *mut libsql_sys::ffi::sqlite3,
+        sql: &str,
+    ) -> Result<Statement> {
+        let text = sql.strip_suffix('\0').expect("NUL-terminated batch");
+        // SQLite checks the length of a non-NUL-terminated input before parsing
+        // it. Preserve that error path, including the original FFI length limit.
+        let input = if raw.is_null()
+            || text.len() >= c_int::MAX as usize - 1
+            || (!text.ends_with('\0') && text.len() > conn.limit(crate::Limit::SqlLength) as usize)
+        {
+            text
+        } else {
+            sql
+        };
+        Self::prepare_inner(conn, raw, input, Some(text))
+    }
+
+    fn prepare_inner(
+        conn: Connection,
+        raw: *mut libsql_sys::ffi::sqlite3,
+        sql: &str,
+        batch_text: Option<&str>,
+    ) -> Result<Statement> {
         match unsafe { libsql_sys::prepare_stmt(raw, sql) } {
-            Ok(stmt) => Ok(Statement {
-                conn,
-                inner: Arc::new(stmt),
-                sql: sql.to_string(),
-            }),
+            Ok(stmt) => {
+                // Batch statements never escape to callers. Retain only the
+                // prepared statement's text, not the unexecuted batch suffix.
+                let text = if let Some(text) = batch_text {
+                    let tail = stmt.tail();
+                    if tail > 0 && tail < text.len() {
+                        &text[..tail]
+                    } else {
+                        text
+                    }
+                } else {
+                    sql
+                };
+                Ok(Statement {
+                    conn,
+                    inner: Arc::new(stmt),
+                    sql: text.to_string(),
+                })
+            }
             Err(libsql_sys::Error::LibError(_err)) => Err(Error::SqliteFailure(
                 errors::extended_error_code(raw),
                 errors::error_from_handle(raw),

@@ -169,13 +169,14 @@ impl Connection {
     where
         S: Into<String>,
     {
-        let sql = sql.into();
-        let mut sql = sql.as_str();
+        let mut buffer = sql.into();
+        buffer.push('\0');
+        let mut sql = buffer.as_str();
 
         let mut batch_rows = Vec::new();
 
-        while !sql.is_empty() {
-            let stmt = self.prepare(sql)?;
+        while sql.len() > 1 {
+            let stmt = Statement::prepare_batch(self.clone(), self.raw, sql)?;
 
             let tail = if !stmt.inner.raw_stmt.is_null() {
                 let returned_rows = stmt.step()?;
@@ -253,7 +254,7 @@ impl Connection {
                 stmt.tail()
             };
 
-            if tail == 0 || tail >= sql.len() {
+            if tail == 0 || tail >= sql.len() - 1 {
                 break;
             }
 
@@ -267,14 +268,15 @@ impl Connection {
     where
         S: Into<String>,
     {
-        let sql = sql.into();
-        let mut sql = sql.as_str();
-        while !sql.is_empty() {
-            let stmt = self.prepare(sql)?;
+        let mut buffer = sql.into();
+        buffer.push('\0');
+        let mut sql = buffer.as_str();
+        while sql.len() > 1 {
+            let stmt = Statement::prepare_batch(self.clone(), self.raw, sql)?;
 
             let tail = stmt.tail();
-            let stmt_sql = if tail == 0 || tail >= sql.len() {
-                sql
+            let stmt_sql = if tail == 0 || tail >= sql.len() - 1 {
+                &sql[..sql.len() - 1]
             } else {
                 &sql[..tail]
             };
@@ -294,7 +296,7 @@ impl Connection {
                 stmt.step()?;
             }
 
-            if tail == 0 || tail >= sql.len() {
+            if tail == 0 || tail >= sql.len() - 1 {
                 break;
             }
 
